@@ -440,6 +440,139 @@ class RelayHandlerTest extends TestCase
         $this->assertFalse($called);
     }
 
+    // ── Device risk identification, silent-check link, passkey capability ─
+
+    /** The bodies of the pushes sent for `$user`, as the fake received them. */
+    private function pushesFor(string $user): array
+    {
+        return array_values(array_map(static fn (array $c): array => $c['body'], array_filter(self::$api->calls(), static function (array $c) use ($user): bool {
+            return $c['path'] === '/login/request' && ($c['body']['externalUsername'] ?? null) === $user;
+        })));
+    }
+
+    private function firstFactorHandler(Touchque $tq, string $user, array $options = []): RelayHandler
+    {
+        return $this->handler($tq, $options + ['rateLimit' => false, 'getLoginUser' => fn () => $user]);
+    }
+
+    public function testLoginForwardsTheHeaderAndTheBodyFieldWinsAndSaysPasskeyCapable(): void
+    {
+        $tq = $this->realClient();
+        $user = self::user('device');
+        self::$api->link($user);
+        $h = $this->firstFactorHandler($tq, $user);
+
+        $this->call($h, 'POST', '/login', [], ['X-Touchque-Device' => 'hdr-1']);
+        $this->call($h, 'POST', '/login', ['touchque_request_id' => 'body-1'], ['X-Touchque-Device' => 'hdr-2']);
+        $this->call($h, 'POST', '/login', ['touchque_request_id' => ''], ['X-Touchque-Device' => 'hdr-3']);
+        $this->call($h, 'POST', '/login', []);
+
+        $pushes = $this->pushesFor($user);
+        $this->assertCount(4, $pushes);
+        $this->assertSame('hdr-1', $pushes[0]['deviceRiskRequestId']);
+        $this->assertSame('body-1', $pushes[1]['deviceRiskRequestId']);
+        $this->assertSame('hdr-3', $pushes[2]['deviceRiskRequestId'], 'an empty field gives way to a header that has one');
+        $this->assertArrayNotHasKey('deviceRiskRequestId', $pushes[3], 'a page without the tag sends nothing');
+        foreach ($pushes as $push) {
+            $this->assertTrue($push['passkeyCapable']);
+        }
+    }
+
+    public function testRiskUnavailableIs503UnavailableWithRetryAfterAndCaseCode(): void
+    {
+        $tq = $this->realClient();
+        $user = self::user('device-risk-unavailable');
+        self::$api->link($user);
+        self::$api->opts(['riskUnavailable' => true]);
+        try {
+            $res = $this->call($this->firstFactorHandler($tq, $user), 'POST', '/login', []);
+        } finally {
+            self::$api->opts(['riskUnavailable' => false]);
+        }
+        $this->assertSame(503, $res->getStatus());
+        $this->assertSame('30', $res->getHeader('Retry-After'));
+        $this->assertSame(
+            ['state' => 'blocked', 'reason' => 'unavailable', 'retryAfter' => 30, 'caseCode' => 'REF-USE'],
+            $res->getBody()['touchque']
+        );
+    }
+
+    public function testPollsStartNothingAndSendNothing(): void
+    {
+        $tq = $this->realClient();
+        $user = self::user('device-poll');
+        self::$api->link($user);
+        $h = $this->firstFactorHandler($tq, $user);
+        $first = $this->call($h, 'POST', '/login', ['touchque_request_id' => 'body-1']);
+        $this->assertSame(202, $first->getStatus());
+        $poll = $this->call($h, 'POST', '/login', ['touchque_request_id' => 'body-2'], ['X-Touchque-Token' => $first->getBody()['token']]);
+        $this->assertSame(202, $poll->getStatus());
+        $this->assertSame(['body-1'], array_column($this->pushesFor($user), 'deviceRiskRequestId'));
+        $this->assertNotContains('/risk/check', array_column(self::$api->calls(), 'path'));
+    }
+
+    public function testRequiredSendsEmptyFalseSendsNothingOwnSourceAndTheCutTo64(): void
+    {
+        $tq = $this->realClient();
+        $user = self::user('device-opts');
+        self::$api->link($user);
+
+        $this->call($this->firstFactorHandler($tq, $user, ['deviceRiskRequired' => true]), 'POST', '/login', []);
+        $this->call($this->firstFactorHandler($tq, $user, ['deviceRisk' => false]), 'POST', '/login', ['touchque_request_id' => 'body-1'], ['X-Touchque-Device' => 'hdr-1']);
+        $this->call($this->firstFactorHandler($tq, $user, ['deviceRisk' => fn ($req) => $req === ['native' => 'request'] ? 'own-1' : null]), 'POST', '/login', ['touchque_request_id' => 'body-1']);
+        $this->call($this->firstFactorHandler($tq, $user), 'POST', '/login', ['touchque_request_id' => str_repeat('a', 80)]);
+        $this->call($this->firstFactorHandler($tq, $user), 'POST', '/login', [], ['X-Touchque-Device' => '']);
+
+        $pushes = $this->pushesFor($user);
+        $this->assertSame('', $pushes[0]['deviceRiskRequestId']);
+        $this->assertArrayNotHasKey('deviceRiskRequestId', $pushes[1]);
+        $this->assertSame('own-1', $pushes[2]['deviceRiskRequestId']);
+        $this->assertSame(str_repeat('a', 64), $pushes[3]['deviceRiskRequestId']);
+        $this->assertSame('', $pushes[4]['deviceRiskRequestId'], 'an empty header is sent as it came');
+
+        $this->expectException(\InvalidArgumentException::class);
+        $this->handler($tq, ['deviceRisk' => 'touchque_request_id']);
+    }
+
+    public function testTheSilentCheckCarriesItAndThePushNamesTheCheck(): void
+    {
+        $tq = $this->realClient();
+        $user = self::user('device-silent');
+        self::$api->link($user);
+        $h = $this->firstFactorHandler($tq, $user, ['silentSignIn' => true]);
+        $res = $this->call($h, 'POST', '/login', ['touchque_request_id' => 'body-1'], ['X-Touchque-Browser' => 'proof-1']);
+        $this->assertSame(202, $res->getStatus());
+
+        $check = self::$api->lastCheck();
+        $this->assertSame('body-1', $check['deviceRiskRequestId']);
+        $push = $this->pushesFor($user)[0];
+        $this->assertSame('body-1', $push['deviceRiskRequestId']);
+        $this->assertMatchesRegularExpression('/\S/', (string)($push['parentCorrelationId'] ?? ''));
+        $taken = array_values(array_filter(self::$api->requests(), fn (array $r) => $r['user'] === $user));
+        $this->assertSame($push['parentCorrelationId'], $taken[0]['parentCorrelationId'], 'the fake kept it: it is the check it answered');
+    }
+
+    public function testPasskeySignInForwardsTheIdentificationAddressAndBrowser(): void
+    {
+        $tq = $this->mockClient();
+        $tq->webauthn->expects($this->once())->method('primaryVerify')
+            ->with('att_1', ['id' => 'x'], '203.0.113.7', 'Mozilla/5.0', 'body-1')
+            ->willReturn(['success' => true, 'externalUsername' => 'user@example.com', 'requestId' => 'req_2']);
+        $res = $this->call($this->handler($tq, ['rateLimit' => false]), 'POST', '/passkey/authenticate/verify',
+            ['attemptId' => 'att_1', 'response' => ['id' => 'x'], 'touchque_request_id' => 'body-1'],
+            ['User-Agent' => 'Mozilla/5.0', 'X-Touchque-Device' => 'hdr-1']);
+        $this->assertSame(200, $res->getStatus());
+    }
+
+    public function testTheOfflineRoutesForwardNothing(): void
+    {
+        $tq = $this->realClient();
+        $user = self::user('device-offline');
+        self::$api->link($user);
+        $this->call($this->firstFactorHandler($tq, $user), 'POST', '/offline/challenge', ['touchque_request_id' => 'body-1'], ['X-Touchque-Device' => 'hdr-1']);
+        $this->assertArrayNotHasKey('deviceRiskRequestId', self::$api->lastBody('/offline/challenge'));
+    }
+
     // ── passkeys ─────────────────────────────────────────────────────────
 
     public function testPasskeyAuthenticateVerify(): void

@@ -103,11 +103,42 @@ class WebAuthn
     /**
      * Step 2 of a passwordless-primary login. On `success = true` the returned
      * `requestId` is a CONFIRMED LoginRequest. On `success = false` with
-     * `requiresStepUp = true`, start the normal `Login::request` flow instead.
+     * `requiresStepUp = true`, start the normal `Login::request` flow instead,
+     * with the answer's `correlationId` as its `$parentCorrelationId`.
+     *
+     * Pass the end user's `$clientIp` and `$userAgent`, and what the page sent
+     * (`$deviceRiskRequestId`, `$clientSignals`…), as you would to
+     * `Login::request`. Both answers carry `externalUsername`, `riskLevel` (how
+     * risky the risk engine found the sign-in), `caseCode` and, for a step-up,
+     * `reasons`; `riskScore` is a capped sum of the risk flags' weights, not a
+     * probability: compare `riskLevel`. A 503 `risk_unavailable` throws
+     * TouchqueRiskUnavailableException.
+     *
+     *     $r = $tq->webauthn->primaryVerify($attemptId, $response, $ip, $ua, $_POST['touchque_request_id'] ?? null);
+     *     if (!empty($r['requiresStepUp'])) {
+     *         $tq->login->request($r['externalUsername'], 'LOGIN', parentCorrelationId: $r['correlationId'] ?? null);
+     *     }
      */
-    public function primaryVerify(string $attemptId, array $response): array
-    {
-        return $this->http->post('/webauthn/authenticate/primary/verify', ['attemptId' => $attemptId, 'response' => $response]);
+    public function primaryVerify(
+        string $attemptId,
+        array $response,
+        ?string $clientIp = null,
+        ?string $userAgent = null,
+        ?string $deviceRiskRequestId = null,
+        ?string $deviceRisk = null,
+        ?string $clientSignals = null,
+        ?array $securityChanges = null,
+        ?array $context = null
+    ): array {
+        $body = ['attemptId' => $attemptId, 'response' => $response];
+        if ($clientIp !== null && $clientIp !== '') {
+            $body['clientIp'] = $clientIp;
+        }
+        if ($userAgent !== null && $userAgent !== '') {
+            $body['userAgent'] = $userAgent;
+        }
+        $body += RiskEvidence::body($deviceRiskRequestId, $deviceRisk, $clientSignals, $securityChanges, $context);
+        return $this->http->post('/webauthn/authenticate/primary/verify', $body);
     }
 
     // ── credential management ────────────────────────────────────────────

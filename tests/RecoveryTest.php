@@ -99,6 +99,9 @@ class RecoveryTest extends TestCase
             fn () => $tq->recovery->start(['external_username' => 'ada@acme.com']),
             fn () => $tq->recovery->start(['externalUsername' => '']),
             fn () => $tq->recovery->start(['externalUsername' => 'ada@acme.com', 'required' => '3']),
+            fn () => $tq->recovery->start(['externalUsername' => 'ada@acme.com', 'deviceRiskRequestId' => ['dre_x']]),
+            fn () => $tq->recovery->start(['externalUsername' => 'ada@acme.com', 'context' => 'pro']),
+            fn () => $tq->recovery->start(['externalUsername' => 'ada@acme.com', 'device_risk_request_id' => 'dre_x']),
             fn () => $tq->recovery->status(''),
             fn () => $tq->recovery->list([]),
         ] as $call) {

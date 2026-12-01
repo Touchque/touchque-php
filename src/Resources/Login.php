@@ -54,6 +54,34 @@ class Login
      * looks like one the user used before but is not the same; the answer's
      * `destination` is ['known' => bool, 'lookalike' => [...]]. Do not repeat
      * it in `$details`. `$locale` ('tr' default, or 'en') is the language of those rows.
+     *
+     * `$deviceRiskRequestId`: the page's Device risk identification, as it came: the tag's
+     * `touchque_request_id` form field, the `X-Touchque-Device` header or `deviceRisk.identify()`'s
+     * requestId, for this account only (preferred over `$deviceRisk`, the page's report). It is
+     * sent whenever it is a string, cut to 64 characters: `''` says the page should have carried
+     * one and did not (`device_identification_missing`, measured only). Leave it null on pages
+     * without the tag. Its signals only ever ask for more.
+     *
+     * `$parentCorrelationId`: the sign-in this request belongs to, the `correlationId` of the
+     * `$tq->risk->check()` (or of the passkey sign-in step-up) that came before it for the same
+     * user, within 10 minutes. Touchque's risk engine then reads them as one sign-in; any other
+     * value is ignored. `$passkeyCapable = true`: your page can run a passkey ceremony for this
+     * request (`@touchque/web` `passkeys.approveLogin`). When Touchque's risk check asks for a
+     * phishing-resistant approval and the user has a passkey, the request then waits for the
+     * passkey (`requiresPasskey`) instead of a push. Sent only when true.
+     *
+     * The answer has `caseCode`, `reasons` and `riskLevel`: how risky Touchque's risk engine found
+     * the request, in one word (`low`, `medium`, `high`, `critical`, `unknown` or `unavailable`;
+     * absent from older servers). A 503 `risk_unavailable` (the risk check could not answer and
+     * your workspace refuses then) throws TouchqueRiskUnavailableException: retryable after
+     * `getRetryAfter()` seconds.
+     *
+     *     $device = $_POST['touchque_request_id'] ?? null;
+     *     $risk = $tq->risk->check(['externalUsername' => $user, 'deviceRiskRequestId' => $device]);
+     *     // PHP 8 named arguments; on PHP 7.4 pass them by position ($deviceRiskRequestId is the 19th,
+     *     // $parentCorrelationId the 21st, $passkeyCapable the 22nd):
+     *     $sent = $tq->login->request($user, 'LOGIN', clientIp: $ip, deviceRiskRequestId: $device,
+     *         parentCorrelationId: $risk['correlationId'] ?? null);
      */
     public function request(
         string $externalUsername,
@@ -75,7 +103,9 @@ class Login
         ?string $qrPairing = null,
         ?string $deviceRisk = null,
         ?string $deviceRiskRequestId = null,
-        ?array $reply = null
+        ?array $reply = null,
+        ?string $parentCorrelationId = null,
+        bool $passkeyCapable = false
     ): array {
         $payload = [
             'externalUsername' => $externalUsername,
@@ -123,9 +153,18 @@ class Login
         if ($deviceRisk !== null && $deviceRisk !== '') {
             $payload['deviceRisk'] = $deviceRisk;
         }
-        // Or its requestId (the Device Risk SDK's touchque_request_id field or identify call), for this account only.
-        if ($deviceRiskRequestId !== null && $deviceRiskRequestId !== '') {
-            $payload['deviceRiskRequestId'] = $deviceRiskRequestId;
+        // Or its requestId (the Device Risk SDK's touchque_request_id field, X-Touchque-Device or identify call), for
+        // this account only: whenever it is a string, '' included (expected but missing), cut to 64 characters.
+        $identification = RiskEvidence::deviceRiskRequestId($deviceRiskRequestId);
+        if ($identification !== null) {
+            $payload['deviceRiskRequestId'] = $identification;
+        }
+        // The sign-in this request belongs to: the correlationId of a risk->check or a passkey step-up.
+        if ($parentCorrelationId !== null && $parentCorrelationId !== '') {
+            $payload['parentCorrelationId'] = $parentCorrelationId;
+        }
+        if ($passkeyCapable) {
+            $payload['passkeyCapable'] = true;
         }
         if ($details !== null && count($details) > 0) {
             $payload['details'] = $details;
@@ -138,7 +177,7 @@ class Login
             $payload['context'] = $context;
         }
         if ($securityChanges !== null && count($securityChanges) > 0) {
-            $payload['securityChanges'] = self::securityChangesBody($securityChanges);
+            $payload['securityChanges'] = RiskEvidence::securityChangesBody($securityChanges);
         }
         if ($destination !== null && count($destination) > 0) {
             $payload['destination'] = $destination;
@@ -150,21 +189,9 @@ class Login
         return $this->http->post('/login/request', $payload);
     }
 
-    /** Dates go out as ISO 8601; strings and epoch milliseconds as given. */
-    private static function securityChangesBody(array $changes): array
-    {
-        $out = [];
-        foreach ($changes as $kind => $at) {
-            if ($at === null) {
-                continue;
-            }
-            $out[$kind] = $at instanceof \DateTimeInterface ? $at->format(\DateTimeInterface::ATOM) : $at;
-        }
-        return $out;
-    }
-
     /**
-     * Check the current status of a login request.
+     * Check the current status of a login request. The answer repeats the request's `riskLevel`
+     * (absent from older servers).
      */
     public function status(string $requestId): array
     {
@@ -239,6 +266,9 @@ class Login
      *         function (array $c) { if (isset($c['challengeCode'])) show("Pick {$c['challengeCode']} on your phone"); });
      *     // PHP 8: verify($user, 'SEND_MONEY', onChallenge: function (array $c) { ... })
      *
+     * `$deviceRiskRequestId`, `$parentCorrelationId` and `$passkeyCapable` go to `request()` as
+     * they are (see there).
+     *
      * @throws TouchquePasskeyRequiredError when a phishing-resistant policy
      *   requires the request to be approved with a passkey (no push sent, `reason` policy), or the user
      *   tapped Approve during a call and the request now waits for a passkey (`reason` step_up).
@@ -261,9 +291,12 @@ class Login
         ?int $challengeDigits = null,
         ?array $securityChanges = null,
         ?array $destination = null,
-        ?string $locale = null
+        ?string $locale = null,
+        ?string $deviceRiskRequestId = null,
+        ?string $parentCorrelationId = null,
+        bool $passkeyCapable = false
     ): array {
-        $requestResult = $this->request($externalUsername, $type, $referenceId, $clientIp, $userAgent, $requireBiometric, $requireNumberMatch, $details, $browserProof, $context, $challengeDigits, null, null, $securityChanges, $destination, $locale);
+        $requestResult = $this->request($externalUsername, $type, $referenceId, $clientIp, $userAgent, $requireBiometric, $requireNumberMatch, $details, $browserProof, $context, $challengeDigits, null, null, $securityChanges, $destination, $locale, null, null, $deviceRiskRequestId, null, $parentCorrelationId, $passkeyCapable);
         $requestId = $requestResult['requestId'];
         if (!empty($requestResult['requiresPasskey'])) {
             throw new TouchquePasskeyRequiredError($requestId);

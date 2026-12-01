@@ -73,6 +73,17 @@ class Steps
      * `$browserProof` (silent sign-ins): the browser's device-bound key proof
      * (`X-Touchque-Browser`), passed through untouched. Once the user approves,
      * Touchque knows this browser.
+     *
+     * `$deviceRiskRequestId`: the page's Device risk identification, as it came
+     * (`touchque_request_id` or `X-Touchque-Device`): sent whenever it is a string
+     * (`''` says the page should have carried one and did not), cut to 64
+     * characters. `$parentCorrelationId`: the silent check (or passkey step-up)
+     * this push follows: its `correlationId`. `$passkeyCapable`: your page can run
+     * the passkey step (`state: 'passkey_required'`) for this request.
+     *
+     * Throws `TouchqueRiskUnavailableException` (`isRetryable()`, `getRetryAfter()`,
+     * `getCaseCode()`) when the risk check gave no verdict and the workspace refuses
+     * then; the guards answer it as 503 `unavailable` with `retryAfter`.
      */
     public static function start(
         Touchque $client,
@@ -84,14 +95,20 @@ class Steps
         ?string $userAgent = null,
         bool $enroll = true,
         ?string $browserProof = null,
-        ?array $context = null
+        ?array $context = null,
+        ?string $deviceRiskRequestId = null,
+        ?string $parentCorrelationId = null,
+        bool $passkeyCapable = false
     ): array {
         if ($user === '') {
             throw new TouchqueConfigException('start() needs the user id');
         }
         $norm = self::normalizeDetails($details);
         try {
-            $res = $client->login->request($user, $action, $referenceId, $ip, $userAgent, false, false, $norm ?: null, $browserProof, $context);
+            $res = $client->login->request(
+                $user, $action, $referenceId, $ip, $userAgent, false, false, $norm ?: null, $browserProof, $context,
+                null, null, null, null, null, null, null, null, $deviceRiskRequestId, null, $parentCorrelationId, $passkeyCapable
+            );
             $canary = isset($res['canary']['url']) && is_string($res['canary']['url']) ? ['url' => $res['canary']['url']] : null;
             $why = self::why($res);
             if (!empty($res['requiresPasskey'])) {

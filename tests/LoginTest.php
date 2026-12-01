@@ -69,6 +69,47 @@ class LoginTest extends TestCase
         $login->request('a@b.com', 'WITHDRAW', null, '203.0.113.7', null, false, false, $details);
     }
 
+    public function testRequestSendsTheIdentificationWheneverItIsAStringAndTheSignInLink(): void
+    {
+        $bodies = [];
+        $http = $this->createMock(HttpClient::class);
+        $http->method('post')->willReturnCallback(function (string $path, array $body) use (&$bodies) {
+            $bodies[] = $body;
+            return ['requestId' => 'req_1', 'riskLevel' => 'low'];
+        });
+        $login = new Login($http);
+        $login->request('a@b.com', deviceRiskRequestId: '');
+        $login->request('a@b.com', deviceRiskRequestId: 'dre_' . str_repeat('z', 90), parentCorrelationId: 'chk-0001-abcd', passkeyCapable: true);
+        $login->request('a@b.com', deviceRiskRequestId: null, parentCorrelationId: '', passkeyCapable: false);
+        $login->request('a@b.com', deviceRiskRequestId: "dre_\xff" . str_repeat('é', 70));
+
+        $this->assertSame(['externalUsername' => 'a@b.com', 'type' => 'LOGIN', 'deviceRiskRequestId' => ''], $bodies[0]);
+        $this->assertSame([
+            'externalUsername' => 'a@b.com', 'type' => 'LOGIN', 'deviceRiskRequestId' => 'dre_' . str_repeat('z', 60),
+            'parentCorrelationId' => 'chk-0001-abcd', 'passkeyCapable' => true,
+        ], $bodies[1]);
+        $this->assertSame(['externalUsername' => 'a@b.com', 'type' => 'LOGIN'], $bodies[2]);
+        // 64 characters, never a cut UTF-8 sequence, and a stray byte cannot fail the call.
+        $this->assertSame(64, preg_match_all('/./su', $bodies[3]['deviceRiskRequestId']));
+        $this->assertNotFalse(json_encode($bodies[3]));
+    }
+
+    public function testVerifyPassesTheIdentificationAndTheSignInLinkOn(): void
+    {
+        $http = $this->createMock(HttpClient::class);
+        $http->expects($this->once())
+            ->method('post')
+            ->with('/login/request', [
+                'externalUsername' => 'a@b.com', 'type' => 'LOGIN', 'deviceRiskRequestId' => '',
+                'parentCorrelationId' => 'chk-0001-abcd', 'passkeyCapable' => true,
+            ])
+            ->willReturn(['requestId' => 'req_1']);
+        $http->method('get')->willReturn(['status' => 'CONFIRMED', 'riskLevel' => 'medium']);
+
+        $result = (new Login($http))->verify('a@b.com', deviceRiskRequestId: '', parentCorrelationId: 'chk-0001-abcd', passkeyCapable: true);
+        $this->assertTrue($result['approved']);
+    }
+
     public function testStatusGetsExpectedPath(): void
     {
         $http = $this->createMock(HttpClient::class);

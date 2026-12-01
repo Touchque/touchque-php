@@ -66,6 +66,14 @@ use Touchque\Touchque;
  *                   known. Set getLoginUser too: the user must have passed your password step.
  *                   ['maxAgeSeconds' => int] sets your own limit on how long ago the last phone approval
  *                   in that browser may be (0 = always ask).
+ *   deviceRisk      false|callable — the page's Device risk identification, forwarded by POST /login (the
+ *                   push and the silent check), POST /passkey/authenticate/verify and passkey registration.
+ *                   Default: the JSON body's `touchque_request_id`, then the X-Touchque-Device header
+ *                   (`@touchque/web` sends it). false forwards nothing; fn($req): ?string is your own source.
+ *                   The offline routes need none: Touchque links the push's.
+ *   deviceRiskRequired bool — your sign-in pages always carry the Device risk tag: a request without the
+ *                   identification is sent as '' (`device_identification_missing`, measured only).
+ *   POST /login also says `passkeyCapable`: the relay's /passkey/login routes run the passkey step.
  */
 class RelayHandler
 {
@@ -83,6 +91,9 @@ class RelayHandler
     private string $actionType;
     /** @var bool|array */
     private $silentSignIn;
+    /** @var false|callable|null */
+    private $deviceRisk;
+    private bool $deviceRiskRequired;
 
     private static bool $warnedPreAuth = false;
 
@@ -118,6 +129,7 @@ class RelayHandler
             }
         }
         Guard::assertSilentSignInOption($options['silentSignIn'] ?? false, 'RelayHandler');
+        Guard::assertDeviceRiskOption($options['deviceRisk'] ?? null, 'RelayHandler');
         $rateLimit = $options['rateLimit'] ?? [];
         if ($rateLimit !== false && !is_array($rateLimit)) {
             throw new \InvalidArgumentException('RelayHandler: "rateLimit" must be an array of options or false.');
@@ -130,6 +142,8 @@ class RelayHandler
         $this->onAuthenticated = $options['onAuthenticated'] ?? null;
         $this->actionType = (string)($options['actionType'] ?? 'LOGIN');
         $this->silentSignIn = $options['silentSignIn'] ?? false;
+        $this->deviceRisk = $options['deviceRisk'] ?? null;
+        $this->deviceRiskRequired = ($options['deviceRiskRequired'] ?? false) === true;
         $this->limiter = $rateLimit === false ? null : new FixedWindowLimiter($rateLimit);
         $this->offlineEnabled = $this->getLoginUser !== null || ($options['allowOfflineWithoutFirstFactor'] ?? false) === true;
 
@@ -272,7 +286,10 @@ class RelayHandler
             $silent['browserProof'],
             $silent['silentSignIn'],
             null,
-            $beforeStart
+            $beforeStart,
+            $this->deviceRisk($ctx, $input),
+            // @touchque/web runs the passkey step through this relay's /passkey/login routes.
+            true
         );
         if ($refused !== null) {
             return $refused;
@@ -424,7 +441,13 @@ class RelayHandler
             return $limited;
         }
         try {
-            $r = $this->tq->webauthn->primaryVerify(self::bodyString($ctx['body'], 'attemptId'), self::bodyArray($ctx['body'], 'response'));
+            $r = $this->tq->webauthn->primaryVerify(
+                self::bodyString($ctx['body'], 'attemptId'),
+                self::bodyArray($ctx['body'], 'response'),
+                $ctx['ip'] !== '' ? $ctx['ip'] : null,
+                $ctx['userAgent'],
+                $this->deviceRisk($ctx, Guard::inputFromHeaders($ctx['header']))
+            );
             if (!empty($r['success'])) {
                 $res = new RelayResponse(200);
                 if ($this->onAuthenticated !== null) {
@@ -519,7 +542,8 @@ class RelayHandler
             $result = Guard::run(
                 $this->tq, $userId, self::PASSKEY_ENROLL_ACTION, null, null,
                 $ctx['ip'] !== '' ? $ctx['ip'] : null, $ctx['userAgent'],
-                $input['token'], $input['offline'], $input['code'], $input['codeType'], false
+                $input['token'], $input['offline'], $input['code'], $input['codeType'], false,
+                null, false, null, null, $this->deviceRisk($ctx, $input)
             );
             if (!isset($result['approved'])) {
                 return self::guardResponse($result);
@@ -601,6 +625,17 @@ class RelayHandler
             return new RelayResponse(400, ['error' => 'externalUsername_required']);
         }
         return $typed;
+    }
+
+    /**
+     * The page's Device risk identification: the JSON body's `touchque_request_id`, then the
+     * X-Touchque-Device header (`$input` from Guard::inputFromHeaders()), or the `deviceRisk` option's.
+     */
+    private function deviceRisk(array $ctx, array $input): ?string
+    {
+        return Guard::deviceRiskInput($ctx['req'], $this->deviceRisk, $this->deviceRiskRequired, [
+            Guard::deviceRiskField($ctx['body']), $input['deviceRisk'] ?? null,
+        ]);
     }
 
     /** null when allowed; otherwise the 429 to send (this IP or this user is over the limit for $route). */

@@ -5,7 +5,9 @@ namespace Touchque\Tests;
 use PHPUnit\Framework\TestCase;
 use Touchque\Config;
 use Touchque\Exceptions\TouchqueAPIException;
+use Touchque\Exceptions\TouchqueErrorCodes;
 use Touchque\Exceptions\TouchqueFeatureException;
+use Touchque\Exceptions\TouchqueRiskUnavailableException;
 use Touchque\Exceptions\TouchqueFeatureNotInPlanException;
 use Touchque\Exceptions\TouchqueFeatureOffException;
 use Touchque\Exceptions\TouchqueFeatureReadOnlyException;
@@ -64,6 +66,18 @@ class FeatureErrorTest extends TestCase
             $this->assertSame('device_risk', $e->getFeature());
             $this->assertSame($reason, $e->getFeatureReason());
         }
+    }
+
+    public function testRiskUnavailableIsItsOwnRetryableException(): void
+    {
+        $err = TouchqueFeatureException::fromResponse('risk_unavailable', 503, ['code' => TouchqueErrorCodes::RISK_UNAVAILABLE, 'caseCode' => 'REF-USE']);
+        $this->assertInstanceOf(TouchqueRiskUnavailableException::class, $err);
+        $this->assertSame([503, 30, true, 'REF-USE'], [$err->getStatus(), $err->getRetryAfter(), $err->isRetryable(), $err->getCaseCode()]);
+        $this->assertSame(12, TouchqueFeatureException::fromResponse('x', 503, ['error' => 'risk_unavailable', 'retryAfter' => 12])->getRetryAfter());
+        $this->assertSame(30, TouchqueFeatureException::fromResponse('x', 503, ['code' => 'risk_unavailable', 'retryAfter' => 0])->getRetryAfter());
+        $other = TouchqueFeatureException::fromResponse('x', 503, ['error' => 'service_unavailable']);
+        $this->assertNotInstanceOf(TouchqueRiskUnavailableException::class, $other);
+        $this->assertFalse($other->isRetryable());
     }
 
     public function testOtherRefusalsStayPlainApiExceptions(): void

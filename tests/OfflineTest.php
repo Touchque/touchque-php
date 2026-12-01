@@ -6,9 +6,65 @@ use PHPUnit\Framework\TestCase;
 use Touchque\Http\HttpClient;
 use Touchque\Resources\Offline;
 use Touchque\Exceptions\TouchqueAPIException;
+use Touchque\Exceptions\TouchqueFeatureException;
+use Touchque\Exceptions\TouchqueRiskUnavailableException;
 
 class OfflineTest extends TestCase
 {
+    /** An Offline whose every call is refused with this answer, as the HTTP client throws it. */
+    private function offlineRefusing(int $status, array $data): Offline
+    {
+        $http = $this->createMock(HttpClient::class);
+        $http->method('post')->willThrowException(TouchqueFeatureException::fromResponse($data['error'] ?? 'refused', $status, $data));
+        return new Offline($http);
+    }
+
+    public function testChallengeAndVerifyTotpSendThePagesEvidenceLikeLoginRequest(): void
+    {
+        $sent = [
+            'clientSignals' => 'cs1', 'deviceRisk' => 'REPORT', 'deviceRiskRequestId' => 'dre_' . str_repeat('c', 60),
+            'context' => ['plan' => 'pro'], 'securityChanges' => ['device' => '2026-11-22T09:30:00+00:00'], 'passkeyCapable' => true,
+        ];
+        $http = $this->createMock(HttpClient::class);
+        $http->expects($this->exactly(2))->method('post')->withConsecutive(
+            ['/offline/challenge', ['externalUsername' => 'a@b.com', 'type' => 'WITHDRAW'] + $sent],
+            ['/offline/totp/verify', ['externalUsername' => 'a@b.com', 'code' => '123456', 'type' => 'LOGIN', 'userAgent' => 'UA', 'deviceRiskRequestId' => '']]
+        )->willReturnOnConsecutiveCalls(
+            ['challengeId' => 'c1', 'challengeCode' => '47', 'caseCode' => 'K7P-2QX', 'riskLevel' => 'medium'],
+            ['approved' => true, 'externalUsername' => 'a@b.com', 'caseCode' => 'K7P-2QX', 'riskLevel' => 'low']
+        );
+        $offline = new Offline($http);
+        $ch = $offline->challenge('a@b.com', 'WITHDRAW', deviceRiskRequestId: 'dre_' . str_repeat('c', 70), deviceRisk: 'REPORT', clientSignals: 'cs1',
+            securityChanges: ['device' => new \DateTimeImmutable('2026-11-22T09:30:00Z'), 'mfa' => null], context: ['plan' => 'pro'], passkeyCapable: true);
+        $this->assertSame(['K7P-2QX', 'medium'], [$ch['caseCode'], $ch['riskLevel']]);
+        $ok = $offline->verifyTotp('a@b.com', '123456', userAgent: 'UA', deviceRiskRequestId: '');
+        $this->assertSame(['approved' => true, 'externalUsername' => 'a@b.com', 'caseCode' => 'K7P-2QX', 'riskLevel' => 'low'], $ok);
+    }
+
+    public function testARefusalInTheApisErrorShapeIsTheReasonWithWhatLayBehindIt(): void
+    {
+        $this->assertSame(
+            ['approved' => false, 'reason' => 'passkey_required', 'attemptsLeft' => null, 'detail' => 'action', 'caseCode' => 'REF-USE'],
+            $this->offlineRefusing(403, ['code' => 'passkey_required', 'reason' => 'action', 'error' => 'passkey_required', 'caseCode' => 'REF-USE'])->verifyTotp('a@b.com', '123456')
+        );
+        $this->assertSame('risk', $this->offlineRefusing(403, ['code' => 'passkey_required', 'reason' => 'risk'])->verifyTotp('a@b.com', '123456')['detail']);
+        $this->assertSame(
+            ['approved' => false, 'reason' => 'phone_not_attested', 'attemptsLeft' => null],
+            $this->offlineRefusing(403, ['code' => 'phone_not_attested', 'error' => 'phone_not_attested'])->verifyTotp('a@b.com', '123456')
+        );
+        $res = $this->offlineRefusing(403, ['code' => 'blocked', 'reason' => 'action'])->verify('c1', 'AAAAAAA');
+        $this->assertSame(['blocked', 'action'], [$res['reason'], $res['detail']]);
+        // The older shape keeps its reason; a code alone is still named.
+        $this->assertSame(
+            ['approved' => false, 'reason' => 'passkey_required', 'attemptsLeft' => null],
+            $this->offlineRefusing(403, ['reason' => 'passkey_required'])->verifyTotp('a@b.com', '123456')
+        );
+        $this->assertSame('some_new_refusal', $this->offlineRefusing(403, ['code' => 'some_new_refusal'])->verifyTotp('a@b.com', '123456')['reason']);
+
+        $this->expectException(TouchqueRiskUnavailableException::class);
+        $this->offlineRefusing(503, ['code' => 'risk_unavailable', 'retryAfter' => 30, 'caseCode' => 'REF-USE'])->verifyTotp('a@b.com', '123456');
+    }
+
     public function testChallengePostsExpectedFields(): void
     {
         $http = $this->createMock(HttpClient::class);

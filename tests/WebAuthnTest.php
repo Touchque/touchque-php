@@ -96,6 +96,22 @@ class WebAuthnTest extends TestCase
         $this->assertTrue($wa->primaryVerify('att_1', ['id' => 'a'])['requiresStepUp']);
     }
 
+    public function testPrimaryVerifySendsTheEndUserAndThePagesEvidenceOnlyWhenGiven(): void
+    {
+        $http = $this->http();
+        $http->expects($this->exactly(2))->method('post')->withConsecutive(
+            ['/webauthn/authenticate/primary/verify', ['attemptId' => 'att_1', 'response' => ['id' => 'k1']]],
+            ['/webauthn/authenticate/primary/verify', [
+                'attemptId' => 'att_1', 'response' => ['id' => 'k1'], 'clientIp' => '203.0.113.7', 'userAgent' => 'UA',
+                'deviceRiskRequestId' => '', 'context' => ['plan' => 'pro'],
+            ]]
+        )->willReturn(['success' => false, 'requiresStepUp' => true, 'correlationId' => 'pky-0001-abcd', 'riskLevel' => 'medium']);
+        $wa = new WebAuthn($http);
+        $wa->primaryVerify('att_1', ['id' => 'k1'], '', '', null, '', '', [], []);
+        $r = $wa->primaryVerify('att_1', ['id' => 'k1'], '203.0.113.7', 'UA', '', context: ['plan' => 'pro']);
+        $this->assertSame(['pky-0001-abcd', 'medium'], [$r['correlationId'], $r['riskLevel']]);
+    }
+
     public function testPrimaryAvailabilitySaysWhetherPasskeySignInIsOn(): void
     {
         $http = $this->http();

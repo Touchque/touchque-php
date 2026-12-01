@@ -66,6 +66,20 @@ use Touchque\Touchque;
  *     $this->app->bind(TouchqueMiddleware::class, fn () => new TouchqueMiddleware(
  *         null, ['silentSignIn' => ['maxAgeSeconds' => 8 * 3600]]));
  *
+ * Device risk (cdn.touchque.com tag): a new attempt forwards the page's
+ * identification by itself, on the push and on the silent check: the form or
+ * JSON body's `touchque_request_id` (the tag fills it in forms), then the
+ * `X-Touchque-Device` header (`@touchque/web` sends it). Options:
+ * `deviceRisk` (false forwards nothing; a callable taking the Request is your
+ * own source), `deviceRiskRequired` (the route's pages always carry the tag:
+ * a request without the identification is sent as '',
+ * `device_identification_missing`, measured only) and `passkeyCapable` (your
+ * page runs the passkey step, e.g. `@touchque/web` with TouchqueRelay
+ * mounted: when Touchque's risk check asks for a phishing-resistant approval
+ * and the user has a passkey, the step is the passkey instead of a push):
+ *
+ *     new TouchqueMiddleware(null, ['deviceRiskRequired' => true, 'passkeyCapable' => true]);
+ *
  * Every answer of 400 and above carries `X-Touchque-State` (and
  * `X-Touchque-Reason` when the step has a reason).
  *
@@ -116,11 +130,27 @@ class TouchqueMiddleware
     protected $errorBody = null;
 
     /**
+     * The page's Device risk identification: null (default: the body's
+     * `touchque_request_id`, then `X-Touchque-Device`), false (forward nothing)
+     * or a callable taking the Request and returning it (null: none).
+     *
+     * @var false|callable|null
+     */
+    protected $deviceRisk = null;
+
+    /** The route's pages always carry the Device risk tag: an absent identification is sent as ''. */
+    protected bool $deviceRiskRequired = false;
+
+    /** Your page can run the passkey step (`state: 'passkey_required'`). Sent as `passkeyCapable`. */
+    protected bool $passkeyCapable = false;
+
+    /**
      * @param Touchque|null $touchque the client; null (the default) resolves it
      *   from Laravel's container (your binding, or TQ_API_KEY / TQ_API_SECRET) on
      *   the first request, where a missing key is an answer, not an exception.
      * @param array $options ['silentSignIn' => bool|array, 'context' => callable(Request): array,
-     *   'errorBody' => callable(array $refusal): mixed]
+     *   'errorBody' => callable(array $refusal): mixed, 'deviceRisk' => false|callable(Request): ?string,
+     *   'deviceRiskRequired' => bool, 'passkeyCapable' => bool]
      */
     public function __construct($touchque = null, array $options = [])
     {
@@ -137,7 +167,17 @@ class TouchqueMiddleware
         if (isset($options['errorBody'])) {
             $this->errorBody = $options['errorBody'];
         }
+        if (array_key_exists('deviceRisk', $options)) {
+            $this->deviceRisk = $options['deviceRisk'];
+        }
+        if (isset($options['deviceRiskRequired'])) {
+            $this->deviceRiskRequired = $options['deviceRiskRequired'] === true;
+        }
+        if (isset($options['passkeyCapable'])) {
+            $this->passkeyCapable = $options['passkeyCapable'] === true;
+        }
         Guard::assertSilentSignInOption($this->silentSignIn, 'TouchqueMiddleware');
+        Guard::assertDeviceRiskOption($this->deviceRisk, 'TouchqueMiddleware');
         if ($this->errorBody !== null && !is_callable($this->errorBody)) {
             throw new \InvalidArgumentException('TouchqueMiddleware: "errorBody" must be callable.');
         }
@@ -185,7 +225,10 @@ class TouchqueMiddleware
             true,
             $silent['browserProof'],
             $silent['silentSignIn'],
-            $this->resolveContext($request)
+            $this->resolveContext($request),
+            null,
+            $this->resolveDeviceRisk($request, $input['deviceRisk']),
+            $this->passkeyCapable
         );
 
         if (isset($result['approved'])) {
@@ -211,6 +254,18 @@ class TouchqueMiddleware
             return null;
         }
         return $user->email ?? (method_exists($user, 'getAuthIdentifier') ? (string)$user->getAuthIdentifier() : null) ?? $user->username ?? null;
+    }
+
+    /**
+     * The page's Device risk identification (default: the form or JSON body's
+     * `touchque_request_id`, then the `X-Touchque-Device` header; the
+     * `deviceRisk` and `deviceRiskRequired` options apply). The query string is
+     * never read.
+     */
+    protected function resolveDeviceRisk(Request $request, ?string $header): ?string
+    {
+        $field = $request->isJson() ? $request->json(Guard::DEVICE_RISK_FIELD) : $request->request->get(Guard::DEVICE_RISK_FIELD);
+        return Guard::deviceRiskInput($request, $this->deviceRisk, $this->deviceRiskRequired, [$field, $header]);
     }
 
     /** What your Touchque Actions get as `event.context` (default: the `context` option, or none). */

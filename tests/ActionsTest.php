@@ -4,7 +4,9 @@ namespace Touchque\Tests;
 
 use PHPUnit\Framework\TestCase;
 use Touchque\Config;
+use Touchque\Exceptions\TouchqueAPIException;
 use Touchque\Exceptions\TouchqueConfigException;
+use Touchque\Resources\ActionTypes;
 use Touchque\Touchque;
 
 /**
@@ -155,5 +157,51 @@ class ActionsTest extends TestCase
         $body = end($calls)['body'];
         $this->assertSame(['mfa' => '2026-10-26T08:00:00+00:00', 'device' => 1761465600000], $body['securityChanges']);
         $this->assertSame('en', $body['locale']);
+    }
+
+    public function testActionTypeCategory(): void
+    {
+        $this->assertSame(['sign_in', 'payment', 'transfer', 'account', 'security', 'data_access', 'admin', 'other'], ActionTypes::CATEGORIES);
+        $tq = $this->client();
+        $find = function () use ($tq): array {
+            foreach ($tq->actionTypes->list() as $t) {
+                if ($t['type'] === 'CATEGORIZED') {
+                    return $t;
+                }
+            }
+            $this->fail('CATEGORIZED is not listed');
+        };
+
+        // Sent as given; Touchque stores it lower-case and returns it.
+        $t = $tq->actionTypes->define('CATEGORIZED', 'Categorized', null, null, null, 'Payment');
+        $calls = self::$api->calls();
+        $this->assertSame(['type' => 'CATEGORIZED', 'name' => 'Categorized', 'category' => 'Payment'], end($calls)['body']);
+        $this->assertSame('payment', $t['category']);
+        $this->assertSame('payment', $find()['category']);
+
+        // Left out: not sent, the category stays.
+        $tq->actionTypes->define('CATEGORIZED', 'Categorized', null, true);
+        $calls = self::$api->calls();
+        $this->assertArrayNotHasKey('category', end($calls)['body']);
+        $this->assertSame('payment', $find()['category']);
+
+        // Null clears it.
+        $t = $tq->actionTypes->define('CATEGORIZED', 'Categorized', null, null, null, null);
+        $calls = self::$api->calls();
+        $body = end($calls)['body'];
+        $this->assertArrayHasKey('category', $body);
+        $this->assertNull($body['category']);
+        $this->assertNull($t['category']);
+        $this->assertNull($find()['category']);
+
+        // An unknown value is the API's 400, naming the field.
+        try {
+            $tq->actionTypes->define('CATEGORIZED', 'Categorized', null, null, null, 'shopping');
+            $this->fail('an unknown category was accepted');
+        } catch (TouchqueAPIException $e) {
+            $this->assertSame(400, $e->getStatus());
+            $this->assertSame('invalid_request', $e->getErrorCode());
+            $this->assertSame('category', $e->getData()['field']);
+        }
     }
 }

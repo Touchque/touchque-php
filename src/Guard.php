@@ -5,6 +5,7 @@ namespace Touchque;
 use Touchque\Exceptions\TouchqueAPIException;
 use Touchque\Exceptions\TouchqueConfigException;
 use Touchque\Exceptions\TouchqueNetworkException;
+use Touchque\Exceptions\TouchqueRiskUnavailableException;
 
 /**
  * Framework-agnostic step-up guard. `Touchque\Laravel\TouchqueMiddleware` is
@@ -15,6 +16,9 @@ use Touchque\Exceptions\TouchqueNetworkException;
  *   repeat with the token   -> 202 while waiting (each answer carries the request's live `expiresAt`),
  *                              then the protected action runs once
  *   refused                 -> 403 / 408 / 423 / 429 {"touchque": {"state": ..., ...}}
+ *   unavailable             -> 503 {"touchque": {"state": "blocked", "reason": "unavailable"}}, with
+ *                              `retryAfter` and `caseCode` when the risk check gave no verdict and
+ *                              the workspace refuses then (`risk_unavailable`)
  *   first-time QR up        -> 202 {"touchque": {"state": "enroll", "expiresAt": ...}} with no
  *                              `enroll`: keep showing the QR; about 15 s before it expires a new
  *                              one comes with `enroll.qrCodeDataUrl` and new recovery codes
@@ -30,6 +34,9 @@ use Touchque\Exceptions\TouchqueNetworkException;
  *   X-Touchque-Code-Type: totp   the rolling time-based code)
  *   X-Touchque-Browser       the browser's device-bound key proof (silent sign-ins,
  *                            read only when the adapter's `silentSignIn` option is on)
+ *   X-Touchque-Device        the page's Device risk identification (the tag's
+ *                            `touchque_request_id`; adapters that have the parsed
+ *                            body read that field first)
  */
 class Guard
 {
@@ -38,6 +45,10 @@ class Guard
     public const CODE_HEADER = 'x-touchque-code';
     public const CODE_TYPE_HEADER = 'x-touchque-code-type';
     public const BROWSER_HEADER = 'x-touchque-browser';
+    public const DEVICE_HEADER = 'x-touchque-device';
+
+    /** The form or JSON field the Device risk tag fills with the page's identification. */
+    public const DEVICE_RISK_FIELD = 'touchque_request_id';
 
     private const TOKEN_TTL_MS = 10 * 60 * 1000;
     /** A real proof is a few hundred characters; anything far larger is not one. */
@@ -73,17 +84,88 @@ class Guard
 
     /**
      * Reads the guard headers from any case-insensitive header getter
-     * (`fn(string $name): ?string`).
+     * (`fn(string $name): ?string`). `deviceRisk` is the `X-Touchque-Device`
+     * header as it came (`''` included), else null; adapters then apply their
+     * `deviceRisk` options with deviceRiskInput().
      */
     public static function inputFromHeaders(callable $get): array
     {
         $offline = $get(self::OFFLINE_HEADER);
+        $device = $get(self::DEVICE_HEADER);
         return [
             'token' => $get(self::TOKEN_HEADER) ?: null,
             'offline' => in_array($offline, ['1', 'true'], true),
             'code' => $get(self::CODE_HEADER) ?: null,
             'codeType' => $get(self::CODE_TYPE_HEADER) ?: null,
+            'deviceRisk' => is_string($device) ? $device : null,
         ];
+    }
+
+    /**
+     * The page's Device risk identification an adapter forwards (run()'s `$deviceRisk`):
+     * - `$source` false: none;
+     * - `$source` a callable: what it returns for `$request`, a string only (null: the page
+     *   carried none);
+     * - otherwise (null, the default) the first non-empty string of `$found` (the parsed
+     *   body's `touchque_request_id` first, then the `X-Touchque-Device` header), else `''`
+     *   when one of them was an empty string.
+     * With `$required` (the route's pages always carry the tag), an identification that is
+     * absent becomes `''`: the page should have carried one (`device_identification_missing`,
+     * measured only).
+     *
+     * @param mixed $request your framework's request, given to a callable `$source`
+     * @param false|callable|null $source the adapter's `deviceRisk` option
+     * @param array $found the candidates as they came, in order
+     */
+    public static function deviceRiskInput($request, $source, bool $required, array $found): ?string
+    {
+        if ($source === false) {
+            return null;
+        }
+        $value = null;
+        if (is_callable($source)) {
+            $own = $source($request);
+            $value = is_string($own) ? $own : null;
+        } else {
+            foreach ($found as $candidate) {
+                if (!is_string($candidate)) {
+                    continue;
+                }
+                if ($candidate !== '') {
+                    $value = $candidate;
+                    break;
+                }
+                $value = $value ?? '';
+            }
+        }
+        return $value === null && $required ? '' : $value;
+    }
+
+    /**
+     * The `touchque_request_id` field of a parsed form or JSON body, when the body is an
+     * array; null otherwise.
+     *
+     * @param mixed $body
+     * @return mixed
+     */
+    public static function deviceRiskField($body)
+    {
+        return is_array($body) ? ($body[self::DEVICE_RISK_FIELD] ?? null) : null;
+    }
+
+    /**
+     * Checks an adapter's `deviceRisk` option: null (default: the body field, then the
+     * header), false (forward nothing) or a callable (your own source).
+     *
+     * @param mixed $option
+     * @throws \InvalidArgumentException
+     */
+    public static function assertDeviceRiskOption($option, string $who): void
+    {
+        if ($option === null || $option === false || is_callable($option)) {
+            return;
+        }
+        throw new \InvalidArgumentException("$who: \"deviceRisk\" must be false or a callable returning the identification (or null).");
     }
 
     /**
@@ -169,7 +251,7 @@ class Guard
 
     /**
      * The headers for a result that is not an approval: `Cache-Control: no-store`,
-     * `Retry-After` when the step has one (423, 429) and, for status >= 400,
+     * `Retry-After` when the step has one (423, 429, a 503 `risk_unavailable`) and, for status >= 400,
      * `X-Touchque-State` plus `X-Touchque-Reason` when the step has a reason.
      * `@touchque/web` rebuilds the step from them when a body has no `touchque`
      * key; cross-origin pages need them in Access-Control-Expose-Headers.
@@ -266,8 +348,8 @@ class Guard
      * your framework's JSON response (encode `null` yourself: Laravel's
      * `JsonResponse(null)` sends `{}`).
      *
-     * `headers` are headers(): `Cache-Control: no-store`, `Retry-After` on 423
-     * and 429, `X-Touchque-State` and `X-Touchque-Reason` on 400 and above.
+     * `headers` are headers(): `Cache-Control: no-store`, `Retry-After` on 423,
+     * 429 and a 503 `risk_unavailable`, `X-Touchque-State` and `X-Touchque-Reason` on 400 and above.
      * `body` is the result's body; for 400 and above with `$errorBody`, what
      * errorBody() makes of it. A callable that throws, or a result that cannot
      * be encoded, is logged (`[Touchque] errorBody failed: <message>`) and the
@@ -411,6 +493,18 @@ class Guard
      * `silent`, `confirmedVia` `SILENT`, `requestId` `silent`, `reasons`).
      * Otherwise, and on any error, the usual push starts.
      *
+     * `$deviceRisk`: the page's Device risk identification, as it came (the tag's
+     * `touchque_request_id` field or the `X-Touchque-Device` header). A new attempt
+     * sends it as `deviceRiskRequestId` on the push and on the silent check; polls
+     * start nothing and send nothing. `''` says the page should have carried one and
+     * did not (measured only); null: the page has no tag. The push after a silent
+     * check that asked names the check's `correlationId` as its `parentCorrelationId`.
+     *
+     * `$passkeyCapable`: your page can run the passkey step (`state:
+     * 'passkey_required'`, e.g. `@touchque/web` with the relay mounted). Sent as
+     * `passkeyCapable`: when Touchque's risk check asks for a phishing-resistant
+     * approval and the user has a passkey, the step is the passkey instead of a push.
+     *
      * `$beforeStart` (for rate limiters): called at most once, only for a poll
      * with a first-time QR token, right before it would start instead of keeping
      * the QR (the user linked: the silent check or the push; the QR expired, is
@@ -435,7 +529,9 @@ class Guard
         ?string $browserProof = null,
         $silentSignIn = false,
         ?array $context = null,
-        ?callable $beforeStart = null
+        ?callable $beforeStart = null,
+        ?string $deviceRisk = null,
+        bool $passkeyCapable = false
     ): array {
         if (!$user) {
             return self::unauthenticated();
@@ -594,16 +690,32 @@ class Guard
 
             // Anything else (no/foreign token, enrollment finished, new attempt): start.
             $proof = $browserProof !== null && $browserProof !== '' && strlen($browserProof) <= self::MAX_BROWSER_PROOF ? $browserProof : null;
+            // The silent check's correlationId: the push that follows is the same sign-in.
+            $parentCorrelationId = null;
             if ($proof !== null && self::silentOn($silentSignIn)) {
-                $silent = self::silentApproval($client, $user, $action, $proof, $ip, $userAgent, $silentSignIn, $context);
+                [$silent, $parentCorrelationId] = self::silentApproval($client, $user, $action, $proof, $ip, $userAgent, $silentSignIn, $context, $deviceRisk);
                 if ($silent !== null) {
                     return ['status' => 200, 'approved' => $silent];
                 }
             }
-            return $issue(Steps::start($client, $action, $user, $norm ?: null, $referenceId, $ip, $userAgent, $enroll, $proof, $context));
+            return $issue(Steps::start(
+                $client, $action, $user, $norm ?: null, $referenceId, $ip, $userAgent, $enroll, $proof, $context,
+                $deviceRisk, $parentCorrelationId, $passkeyCapable
+            ));
         } catch (TouchqueConfigException $err) {
             $client->log('error', '[Touchque] ' . $err->getMessage());
             return self::misconfigured();
+        } catch (TouchqueRiskUnavailableException $err) {
+            // The risk check gave no verdict and the workspace refuses then: nothing reached the phone.
+            // Same answer as an outage, plus when to try again and the case code.
+            $step = ['state' => 'blocked', 'reason' => 'unavailable', 'retryAfter' => $err->getRetryAfter()];
+            if ($err->getCaseCode() !== null) {
+                $step['caseCode'] = $err->getCaseCode();
+            }
+            return ['status' => 503, 'body' => [
+                'touchque' => $step,
+                'error' => ['code' => 'unavailable', 'message' => 'Two-factor approval is temporarily unavailable.'],
+            ]];
         } catch (TouchqueNetworkException | TouchqueAPIException $err) {
             $client->log('error', '[Touchque] approval failed: ' . Config::describe($err));
             return ['status' => 503, 'body' => [
@@ -632,36 +744,43 @@ class Guard
 
     /**
      * Asks Touchque whether this known browser may sign in without the phone.
-     * Fails closed: only an answer of exactly `prompt: false` approves; any
-     * error (network, 4xx, 5xx, a server without silent sign-ins, a bad
-     * option) means "ask as usual".
+     * Returns `[approval, correlationId]`. Fails closed: only an answer of
+     * exactly `prompt: false` approves; any error (network, 4xx, 5xx, a server
+     * without silent sign-ins, a bad option) means "ask as usual"
+     * (`[null, null]`). When it asks, `correlationId` is the check's, for the
+     * push that follows.
      *
      * @param bool|array $silentSignIn
+     * @return array{0: ?array, 1: ?string}
      */
-    private static function silentApproval(Touchque $client, string $user, string $action, string $proof, ?string $ip, ?string $userAgent, $silentSignIn, ?array $context = null): ?array
+    private static function silentApproval(Touchque $client, string $user, string $action, string $proof, ?string $ip, ?string $userAgent, $silentSignIn, ?array $context = null, ?string $deviceRisk = null): array
     {
         try {
             $options = ['externalUsername' => $user, 'type' => $action, 'clientIp' => $ip, 'userAgent' => $userAgent, 'browserProof' => $proof];
             if ($context) {
                 $options['context'] = $context;
             }
+            if ($deviceRisk !== null) {
+                $options['deviceRiskRequestId'] = $deviceRisk;
+            }
             if (is_array($silentSignIn) && isset($silentSignIn['maxAgeSeconds'])) {
                 $options['maxAgeSeconds'] = $silentSignIn['maxAgeSeconds'];
             }
             $res = $client->risk->check($options);
             if (($res['prompt'] ?? true) !== false) {
-                return null;
+                $correlationId = $res['correlationId'] ?? null;
+                return [null, is_string($correlationId) && $correlationId !== '' ? $correlationId : null];
             }
-            return [
+            return [[
                 'requestId' => 'silent', 'user' => $user, 'action' => $action,
                 'assurance' => ['phishingResistant' => false, 'method' => 'silent'],
                 'confirmedVia' => 'SILENT', 'approvalProof' => null,
                 // Nothing was sent to the phone; why Touchque let this known browser in.
                 'reasons' => is_array($res['reasons'] ?? null) ? $res['reasons'] : [],
-            ];
+            ], null];
         } catch (\Throwable $err) {
             $client->log('warning', '[Touchque] silent sign-in check failed, asking the phone: ' . Config::describe($err));
-            return null;
+            return [null, null];
         }
     }
 }

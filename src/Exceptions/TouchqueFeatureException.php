@@ -37,9 +37,15 @@ class TouchqueFeatureException extends TouchqueAPIException
         return static::REASON;
     }
 
-    /** The exception for an error answer: a feature exception for the three feature codes, else TouchqueAPIException. */
+    /**
+     * The exception for an error answer: TouchqueRiskUnavailableException for `risk_unavailable`,
+     * a feature exception for the three feature codes, else TouchqueAPIException.
+     */
     public static function fromResponse(string $message, int $status, array $data): TouchqueAPIException
     {
+        if (($data['code'] ?? null) === TouchqueErrorCodes::RISK_UNAVAILABLE || ($data['error'] ?? null) === TouchqueErrorCodes::RISK_UNAVAILABLE) {
+            return new TouchqueRiskUnavailableException($message, $status, $data);
+        }
         $class = self::BY_ERROR[$data['error'] ?? ''] ?? TouchqueAPIException::class;
         return new $class($message, $status, $data);
     }

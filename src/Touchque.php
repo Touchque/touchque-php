@@ -101,10 +101,26 @@ class Touchque
      * the linking QR (the phone shows where the QR was asked for).
      * `$browserProof` (silent sign-ins): the `X-Touchque-Browser` header, passed through
      * untouched; once the user approves, Touchque knows this browser.
+     * `$deviceRiskRequestId` (the page's Device risk identification, as it came),
+     * `$parentCorrelationId` (the silent check this push follows) and `$passkeyCapable`
+     * (your page runs the passkey step) go to `login->request()` as they are.
      */
-    public function start(string $action, string $user, ?array $details = null, ?string $referenceId = null, ?string $ip = null, ?string $userAgent = null, ?string $browserProof = null): array
-    {
-        return Steps::start($this, $action, $user, $details, $referenceId, $ip, $userAgent, true, $browserProof);
+    public function start(
+        string $action,
+        string $user,
+        ?array $details = null,
+        ?string $referenceId = null,
+        ?string $ip = null,
+        ?string $userAgent = null,
+        ?string $browserProof = null,
+        ?string $deviceRiskRequestId = null,
+        ?string $parentCorrelationId = null,
+        bool $passkeyCapable = false
+    ): array {
+        return Steps::start(
+            $this, $action, $user, $details, $referenceId, $ip, $userAgent, true, $browserProof, null,
+            $deviceRiskRequestId, $parentCorrelationId, $passkeyCapable
+        );
     }
 
     /** Where a started approval is now: waiting, approved, rejected, expired… */

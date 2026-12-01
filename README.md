@@ -124,7 +124,16 @@ or from code:
 
 ```php
 $tq->actionTypes->define('SEND_MONEY', 'Send money', null, true);   // type, name, description, critical
+
+// With a category, which groups the dashboard's action type statistics:
+$tq->actionTypes->define('SEND_MONEY', 'Send money', null, true, null, 'transfer');
 ```
+
+`category` is one of `ActionTypes::CATEGORIES`: `sign_in`, `payment`, `transfer`, `account`,
+`security`, `data_access`, `admin`, `other` (any case; Touchque stores it lower-case). Left out, the
+call keeps the category the dashboard has; `null` clears it; any other value is refused with a
+`TouchqueAPIException` (400 `invalid_request`, `getData()['field']` is `'category'`). `list()`
+returns each type's `category` (null when it has none). A request still names only its action type.
 
 The guard refuses what is not ready. A name that is not defined is a setup error
 (`TouchqueConfigException`, "Unknown action …"): the guard answers 500 with `reason: 'misconfigured'`. A type
@@ -660,9 +669,76 @@ $browsers = $tq->risk->browsers(['externalUsername' => $user])['browsers'];   //
 $tq->risk->forgetBrowsers(['externalUsername' => $user]);                     // all; add 'thumbprint' for one
 ```
 
-`$tq->login->request()` takes the proof as its last argument (`$browserProof`) too. Forget a user's browsers after a
+`$tq->login->request()` takes the proof (`$browserProof`) too. Forget a user's browsers after a
 password reset or a "sign out everywhere". `check()` reads the answer fail-closed: `prompt` is `false` only when
-Touchque answered the boolean `false`.
+Touchque answered the boolean `false`. With `login->request()`, pass the check's `correlationId` as
+`$parentCorrelationId` on the push that follows (see below).
+
+## Risk level, Device risk and one sign-in across calls
+
+**`riskLevel` instead of a score.** Approvals and decisions say how risky Touchque's risk engine found them in one
+word: `low` (allowed without number matching), `medium` (number matching for a signal that is not a blind spot),
+`high` (a hard signal), `critical` (the engine refused it), `unknown` (the only friction is a blind spot, such as no
+usable address) or `unavailable` (no verdict). It is in the answers of `login->request()`, `login->status()`,
+`webauthn->primaryVerify()`, `offline->challenge()`, `offline->verifyTotp()` and `recovery->start()`, and in the
+login-result webhooks. `riskScore`, where an answer still has it, is a capped sum of the risk flags' weights, not a
+probability: compare `riskLevel`. Older servers leave it out.
+
+**The page's Device risk identification.** With the Device risk tag on the page, the form carries
+`touchque_request_id`, or the request the `X-Touchque-Device` header. Pass it as it came as `$deviceRiskRequestId`
+to `login->request()`, `risk->check()`, `offline->challenge()`, `offline->verifyTotp()`, `webauthn->primaryVerify()`
+and `recovery->start()`: it is sent whenever it is a string, cut to 64 characters. `''` says the page should have
+carried one and did not (`device_identification_missing`, measured only); leave it null on pages without the tag.
+The offline QR and code, passkey sign-in and recovery also take `$clientSignals`, `$deviceRisk`, `$securityChanges`
+and `$context`, as `login->request()` does, so your workspace's access rules and Actions see the same evidence on
+every channel.
+
+**One sign-in across calls.** `risk->check()` answers `correlationId`, and so does `webauthn->primaryVerify()` when it
+asks for a step-up. Pass it as `$parentCorrelationId` on the `login->request()` that follows for the same user, within
+10 minutes: Touchque's risk engine then reads them as one sign-in (any other value is ignored). Set `$passkeyCapable`
+to true when your page can run a passkey ceremony for the request: when the risk check asks for a phishing-resistant
+approval and the user has a passkey, the request then waits for the passkey (`requiresPasskey`) instead of a push.
+`offline->challenge()` and `offline->verifyTotp()` take it too: with it, such a QR or code is refused with
+`passkey_required` so your page asks for the passkey.
+
+```php
+$device = $request->input('touchque_request_id') ?? $request->header('X-Touchque-Device');
+$passed = $tq->webauthn->primaryVerify($attemptId, $response, $request->ip(), $request->userAgent(), $device);
+if (!empty($passed['requiresStepUp'])) {
+    // PHP 8 named arguments; on PHP 7.4 pass them by position.
+    $push = $tq->login->request($passed['externalUsername'], 'LOGIN', clientIp: $request->ip(), deviceRiskRequestId: $device,
+        parentCorrelationId: $passed['correlationId'] ?? null, passkeyCapable: true);
+    echo $push['riskLevel'] ?? '', ' ', $push['caseCode'] ?? ''; // medium K7P-2QX
+}
+```
+
+**The adapters do it for you.** `TouchqueMiddleware` and the relay (`RelayHandler`, so `TouchqueRelay`) forward the
+page's identification by themselves: the body's `touchque_request_id` first (the middleware reads the form or JSON
+body, never the query string; the relay its JSON body), then the `X-Touchque-Device` header (`@touchque/web` sends it,
+`Guard::DEVICE_HEADER`). A new attempt sends it on the push and on the silent check (polls send nothing), and the push
+after a silent check is linked to it. The relay says it can run the passkey step (`passkeyCapable`); set
+`passkeyCapable` on the middleware when your page runs it (`@touchque/web` with the relay mounted). Passkey sign-in
+forwards the identification too; the offline routes need none (Touchque links the push the QR follows). Calling
+`Guard::run()` yourself: pass `$deviceRisk` and `$passkeyCapable` (its last parameters); `Guard::deviceRiskInput()`
+picks the value the way the adapters do.
+
+```php
+// These pages always carry the tag (a missing identification is sent as ''), and run the passkey step.
+$this->app->bind(TouchqueMiddleware::class, fn () => new TouchqueMiddleware(null, [
+    'deviceRiskRequired' => true,
+    'passkeyCapable' => true,
+]));
+
+new TouchqueRelay($tq, [
+    'getLoginUser' => fn (Request $r) => $r->session()->get('password_verified_user'),
+    'deviceRisk' => fn (Request $r) => $r->session()->get('device_request_id'), // your own source; false forwards nothing
+]);
+```
+
+**When the risk check cannot answer.** Your workspace decides (App user policy, "When the risk check cannot
+answer"): ask with number matching (the default), refuse critical actions, or refuse. A refusal throws
+`TouchqueRiskUnavailableException` (503 `risk_unavailable`): `isRetryable()` is true, try again after
+`getRetryAfter()` seconds, and show `getCaseCode()` if it keeps happening. The silent check never refuses: it asks.
 
 ## Never Locked Out (lost, dead or new phone)
 
@@ -706,7 +782,8 @@ try {
 }
 ```
 
-`caseCode` is in the `login->request` and `risk->check` answers and every step (the guard keeps it while it waits);
+`caseCode` is in the `login->request` and `risk->check` answers, the answers of the offline QR and code, passkey
+sign-in and `recovery->start`, and every step (the guard keeps it while it waits);
 `TouchqueAPIException::getCaseCode()` carries it on refusals.
 
 ## Blocking `verify()` and number matching
@@ -831,6 +908,15 @@ if ($purpose === 'approve') {
 All SDK exceptions extend `TouchqueException`: `TouchqueAPIException`,
 `TouchqueNetworkException`, `TouchqueConfigException`,
 `TouchquePasskeyRequiredError`.
+
+Refusals to branch on are in `TouchqueErrorCodes` (`$e->getErrorCode()`; `$e->getReason()` says by what):
+`risk_unavailable` (503: the risk check could not answer and your workspace refuses then; a
+`TouchqueRiskUnavailableException`, still a `TouchqueAPIException`, with `isRetryable()` true and `getRetryAfter()`),
+`phone_not_attested` (403: your workspace accepts only an attested phone here), `passkey_required` (403, reason
+`'action'`: one of your Touchque Actions, or `'risk'`: the risk check), `blocked` (403, reason `'action'`, `'risk'`,
+`'geo_policy'`, `'access_policy'`…) and `requested_by_not_allowed` (400: a platform-only field). `offline->verify()`
+and `offline->verifyTotp()` return these as `['approved' => false, 'reason', 'detail'?]` (`detail`: what lay behind
+it), except `risk_unavailable`, which they throw.
 
 A feature your organization cannot use here throws a `TouchqueFeatureException` (still a `TouchqueAPIException`, status 403) with `getFeature()` (`device_risk`, `ai_agents`…) and `getFeatureReason()`: `TouchqueFeatureNotInPlanException`, `TouchqueFeatureReadOnlyException` or `TouchqueFeatureOffException` — not in its plan (an owner or admin adds it in the Touchque dashboard), being turned off (reads work for 14 days, changes are refused) or switched off on this Touchque deployment.
 

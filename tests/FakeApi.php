@@ -109,6 +109,33 @@ class FakeApi
         return $this->getJson('/__test/last-check');
     }
 
+    /** The body of the last call to `$path`, as the fake received it, or null. */
+    public function lastBody(string $path): ?array
+    {
+        $body = null;
+        foreach ($this->calls() as $c) {
+            if (($c['path'] ?? null) === $path) {
+                $body = $c['body'];
+            }
+        }
+        return $body;
+    }
+
+    /**
+     * The requests so far, as the fake took them: `id`, `user`, `status`, `riskLevel`,
+     * `deviceRiskRequestId`, `parentCorrelationId`, `passkeyCapable`…
+     */
+    public function requests(): array
+    {
+        return $this->getJson('/__test/requests') ?? [];
+    }
+
+    /** Registers a passkey of `$user` for passkey sign-in; returns its credential id. */
+    public function passkey(string $user): string
+    {
+        return $this->call('/__test/passkey', ['user' => $user])['credentialId'];
+    }
+
     /** Forgets every request, linked user, known browser and option. */
     public function reset(): void
     {

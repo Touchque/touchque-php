@@ -42,6 +42,23 @@ class ContractTest extends TestCase
         return new Touchque(new Config('tq_test_key', 'test_secret', self::$api->baseUrl));
     }
 
+    public function testStartPassesTheDeviceRiskIdentificationTheCheckAndPasskeyCapableOn(): void
+    {
+        self::$api->link('start-device@acme.com');
+        $tq = $this->client();
+        $check = $tq->risk->check(['externalUsername' => 'start-device@acme.com']);
+        $tq->start('LOGIN', 'start-device@acme.com', null, null, null, null, null, str_repeat('d', 70), $check['correlationId'], true);
+        $sent = self::$api->lastBody('/login/request');
+        $this->assertSame(str_repeat('d', 64), $sent['deviceRiskRequestId']);
+        $this->assertSame($check['correlationId'], $sent['parentCorrelationId']);
+        $this->assertTrue($sent['passkeyCapable']);
+        $tq->start('LOGIN', 'start-device@acme.com');
+        $plain = self::$api->lastBody('/login/request');
+        foreach (['deviceRiskRequestId', 'parentCorrelationId', 'passkeyCapable'] as $key) {
+            $this->assertArrayNotHasKey($key, $plain);
+        }
+    }
+
     public function testWaitingStepCarriesTheTelemetryToken(): void
     {
         // R1-04: the browser can only post behavioural signals with this token.

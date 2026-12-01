@@ -38,6 +38,29 @@ class RiskTest extends TestCase
         $this->assertSame('shadow', Risk::parseCheck(['prompt' => true, 'silentMode' => 'shadow'])['silentMode']);
     }
 
+    public function testTheChecksCorrelationIdIsKeptOnlyInTheShapeTouchqueTakesBack(): void
+    {
+        $id = '00000000-0000-4000-c000-000000000001';
+        $this->assertSame($id, Risk::parseCheck(['prompt' => true, 'correlationId' => $id])['correlationId']);
+        foreach (['short', str_repeat('a', 129), "$id\n", 'has a space', 42, null] as $bad) {
+            $this->assertArrayNotHasKey('correlationId', Risk::parseCheck(['prompt' => true, 'correlationId' => $bad]), var_export($bad, true));
+        }
+    }
+
+    public function testCheckSendsTheIdentificationWheneverItIsAString(): void
+    {
+        $http = $this->createMock(HttpClient::class);
+        $http->expects($this->exactly(3))->method('post')->withConsecutive(
+            ['/risk/check', ['externalUsername' => 'jane@acme.com', 'deviceRiskRequestId' => '']],
+            ['/risk/check', ['externalUsername' => 'jane@acme.com', 'deviceRiskRequestId' => 'dre_' . str_repeat('z', 60)]],
+            ['/risk/check', ['externalUsername' => 'jane@acme.com']]
+        )->willReturn(['prompt' => true, 'correlationId' => 'chk-0001-abcd']);
+        $risk = new Risk($http);
+        $this->assertSame('chk-0001-abcd', $risk->check(['externalUsername' => 'jane@acme.com', 'deviceRiskRequestId' => ''])['correlationId']);
+        $risk->check(['externalUsername' => 'jane@acme.com', 'deviceRiskRequestId' => 'dre_' . str_repeat('z', 90)]);
+        $risk->check(['externalUsername' => 'jane@acme.com', 'deviceRiskRequestId' => null]);
+    }
+
     public function testCheckSendsOnlyTheGivenCamelCaseOptions(): void
     {
         $http = $this->createMock(HttpClient::class);

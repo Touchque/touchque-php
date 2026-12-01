@@ -78,6 +78,53 @@ class LaravelMiddlewareTest extends TestCase
         $this->assertTrue(json_decode($done->getContent(), true)['done']);
     }
 
+    public function testTheFormOrJsonFieldThenTheHeaderIsForwardedWithPasskeyCapable(): void
+    {
+        $user = 'device-' . bin2hex(random_bytes(3)) . '@acme.com';
+        self::$api->link($user);
+        $make = function (array $options) use ($user): TouchqueMiddleware {
+            return new class ($this->client(), $options, $user) extends TouchqueMiddleware {
+                private string $who;
+
+                public function __construct($tq, array $options, string $who)
+                {
+                    parent::__construct($tq, $options);
+                    $this->who = $who;
+                }
+
+                protected function resolveUser(Request $request): ?string
+                {
+                    return $this->who;
+                }
+            };
+        };
+        $handler = fn () => new JsonResponse(['ran' => true]);
+
+        $form = Request::create('/transfer', 'POST', ['touchque_request_id' => 'form-1']);
+        $form->headers->set('X-Touchque-Device', 'hdr-1');
+        $make(['passkeyCapable' => true])->handle($form, $handler, 'SEND_MONEY');
+
+        $json = Request::create('/transfer', 'POST', [], [], [], ['CONTENT_TYPE' => 'application/json'], (string)json_encode(['touchque_request_id' => 'json-1']));
+        $make([])->handle($json, $handler, 'SEND_MONEY');
+
+        $header = Request::create('/transfer?touchque_request_id=query-1', 'POST');
+        $header->headers->set('X-Touchque-Device', 'hdr-2');
+        $make([])->handle($header, $handler, 'SEND_MONEY');
+
+        $make(['deviceRiskRequired' => true])->handle(Request::create('/transfer', 'POST'), $handler, 'SEND_MONEY');
+        $make(['deviceRisk' => false])->handle($form, $handler, 'SEND_MONEY');
+
+        $pushes = array_values(array_map(fn (array $c) => $c['body'], array_filter(self::$api->calls(), fn (array $c) => $c['path'] === '/login/request' && ($c['body']['externalUsername'] ?? null) === $user)));
+        $this->assertCount(5, $pushes);
+        $this->assertSame('form-1', $pushes[0]['deviceRiskRequestId']);
+        $this->assertTrue($pushes[0]['passkeyCapable']);
+        $this->assertSame('json-1', $pushes[1]['deviceRiskRequestId']);
+        $this->assertArrayNotHasKey('passkeyCapable', $pushes[1]);
+        $this->assertSame('hdr-2', $pushes[2]['deviceRiskRequestId'], 'the query string is never read');
+        $this->assertSame('', $pushes[3]['deviceRiskRequestId']);
+        $this->assertArrayNotHasKey('deviceRiskRequestId', $pushes[4]);
+    }
+
     public function testDetailsFromARequestMacroReachThePhone(): void
     {
         self::$api->link('mac@acme.com');

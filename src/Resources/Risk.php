@@ -24,6 +24,8 @@ class Risk
 {
     private const ASSURANCE = ['high', 'normal', 'low'];
     private const CHECK_OPTIONS = ['externalUsername', 'type', 'clientIp', 'userAgent', 'browserProof', 'clientSignals', 'deviceRisk', 'deviceRiskRequestId', 'maxAgeSeconds', 'context'];
+    /** A correlation id Touchque accepts back as `parentCorrelationId`. */
+    private const CORRELATION_ID = '/^[A-Za-z0-9._:-]{8,128}\z/';
 
     private HttpClient $http;
 
@@ -36,9 +38,11 @@ class Risk
      * Reads a `POST /risk/check` answer, failing closed: `prompt` is false ONLY
      * when the answer says exactly `prompt: false` (a boolean). Malformed
      * `reasons` become `[]`, and an unknown or missing `assurance` is `normal`.
+     * `correlationId` is kept only in the shape Touchque takes back (8-128
+     * characters of A-Z, a-z, 0-9, `.`, `_`, `:`, `-`).
      *
      * @param mixed $raw the decoded JSON answer
-     * @return array{prompt: bool, reasons: array<int, array{code: string, text: string}>, assurance: string, silentMode: string}
+     * @return array{prompt: bool, reasons: array<int, array{code: string, text: string}>, assurance: string, silentMode: string, caseCode?: string, correlationId?: string}
      */
     public static function parseCheck($raw): array
     {
@@ -62,12 +66,22 @@ class Risk
         if (isset($body['caseCode']) && is_string($body['caseCode'])) {
             $out['caseCode'] = $body['caseCode'];
         }
+        // The check's id: the push that follows names it as its parentCorrelationId.
+        if (isset($body['correlationId']) && is_string($body['correlationId']) && preg_match(self::CORRELATION_ID, $body['correlationId']) === 1) {
+            $out['correlationId'] = $body['correlationId'];
+        }
         return $out;
     }
 
     /**
      * Should this sign-in ask the phone? Sends nothing to the phone.
      * Skip the push only when `prompt` is `false`; on any error, ask as usual.
+     * The push that follows is the same sign-in: pass the answer's
+     * `correlationId` as its `parentCorrelationId` (within 10 minutes).
+     *
+     *     $risk = $tq->risk->check(['externalUsername' => $user, 'browserProof' => $proof]);
+     *     if ($risk['prompt'] === false) { signIn($user); }
+     *     $tq->login->request($user, 'LOGIN', browserProof: $proof, parentCorrelationId: $risk['correlationId'] ?? null);
      *
      * @param array $options
      *   - externalUsername (string, required) the user in YOUR system
@@ -76,17 +90,20 @@ class Risk
      *   - userAgent        (string)
      *   - browserProof     (string) the browser's device-bound key proof (`X-Touchque-Browser`), passed through untouched
      *   - clientSignals    (string) the end user's page check from @touchque/web (startClientSignals()->encode()): software driving the browser is never silent
-     *   - deviceRisk       (string) the Touchque Device Risk identification (from the Device Risk SDK's tag or identify call); optional:
-     *                      the page's report, relayed untouched. A device signal is never silent
-     *   - deviceRiskRequestId (string) the Touchque Device Risk identification's requestId (from the Device Risk SDK's tag or
-     *                      identify call); optional, preferred over deviceRisk
+     *   - deviceRisk       (string) the Touchque Device Risk report (from the Device Risk SDK's tag or collect call); optional:
+     *                      relayed untouched. A device signal is never silent
+     *   - deviceRiskRequestId (string) the Touchque Device Risk identification's requestId (from the Device Risk SDK's tag:
+     *                      its touchque_request_id field or the X-Touchque-Device header, or its identify call); optional,
+     *                      preferred over deviceRisk. Sent whenever it is a string, cut to 64 characters: '' says the page
+     *                      should have carried one and did not (device_identification_missing). Leave it out on pages without the tag.
      *   - maxAgeSeconds    (int >= 0) your own limit on how long ago the last phone approval in this browser may be;
      *                      0 = always ask. Touchque never goes beyond its own limit (7 days).
      *   - context          (array) for your Touchque Actions only (`event.context`)
-     * @return array{prompt: bool, reasons: array<int, array{code: string, text: string}>, assurance: string, silentMode: string}
+     * @return array{prompt: bool, reasons: array<int, array{code: string, text: string}>, assurance: string, silentMode: string, caseCode?: string, correlationId?: string}
      *   `reasons` codes: known_browser, recent_approval, same_phone, familiar_network, no_risk_signal (silent);
      *   no_browser_key, new_browser, approval_too_old, critical_action, risk_signal, silent_mode_shadow, … (asked).
      *   `silentMode` 'shadow': silent sign-ins are only measured, so `prompt` is always true.
+     *   `correlationId`: this check's id, for the push that follows (absent from older servers).
      *
      * @throws TouchqueConfigException when `externalUsername` is missing or an option is unknown or invalid.
      */
@@ -102,7 +119,10 @@ class Risk
             if (!is_string($options[$key])) {
                 throw new TouchqueConfigException("risk->check(): \"$key\" must be a string");
             }
-            if ($options[$key] !== '') {
+            if ($key === 'deviceRiskRequestId') {
+                // '' included: the page should have carried an identification and did not.
+                $body[$key] = RiskEvidence::deviceRiskRequestId($options[$key]);
+            } elseif ($options[$key] !== '') {
                 $body[$key] = $options[$key];
             }
         }

@@ -21,13 +21,17 @@ use Touchque\Exceptions\TouchqueConfigException;
  * Admins can stop a running recovery with `veto()`. Options are arrays with
  * camelCase keys, like the API:
  *
- *     $r = $tq->recovery->start(['externalUsername' => $user, 'clientIp' => $ip, 'displayName' => 'Ada']);
+ *     $r = $tq->recovery->start(['externalUsername' => $user, 'clientIp' => $ip, 'displayName' => 'Ada',
+ *         'deviceRiskRequestId' => $_POST['touchque_request_id'] ?? null]);
  *     showQr($r['bindUri']);   // the new phone scans it
  */
 class Recovery
 {
     public const OPEN_STATUSES = ['AWAITING_DEVICE', 'VOUCHING', 'COOLING'];
-    private const START_OPTIONS = ['externalUsername', 'clientIp', 'userAgent', 'displayName', 'fallbackVouchers', 'required', 'coolOffMinutes', 'details', 'noticeDetails'];
+    private const START_OPTIONS = [
+        'externalUsername', 'clientIp', 'userAgent', 'displayName', 'fallbackVouchers', 'required', 'coolOffMinutes', 'details', 'noticeDetails',
+        'deviceRiskRequestId', 'deviceRisk', 'clientSignals', 'securityChanges', 'context',
+    ];
 
     private HttpClient $http;
 
@@ -69,7 +73,11 @@ class Recovery
     /**
      * Starts moving the user to a new phone. Call it only after the first
      * factor. Throws TouchqueAPIException with error code `not_enough_vouchers`,
-     * `recovery_in_progress`, `blocked`, `frozen` or `rate_limited`.
+     * `recovery_in_progress`, `blocked` (`getReason()` `'risk'` or `'action'`),
+     * `frozen` or `rate_limited`, and TouchqueRiskUnavailableException (503
+     * `risk_unavailable`) when the risk check cannot answer and your workspace
+     * refuses then. The answer has `caseCode` and `riskLevel` (absent from older
+     * servers).
      *
      * @param array $options
      *   - externalUsername (string, required)
@@ -78,6 +86,9 @@ class Recovery
      *   - required (int >= 2), coolOffMinutes (int >= 1): raise the floors (2 vouchers, 15 minutes)
      *   - details (array of ['label' => string, 'value' => string]) what the vouchers' phones show
      *   - noticeDetails (same shape) what the old phone shows (approve to move now, reject to stop)
+     *   - deviceRiskRequestId, deviceRisk, clientSignals (string), securityChanges, context (array): what the
+     *     reset page sent and what your system knows, as `login->request()` takes them. deviceRiskRequestId is
+     *     sent whenever it is a string, cut to 64 characters ('' says the page should have carried one).
      */
     public function start(array $options): array
     {
@@ -112,6 +123,18 @@ class Recovery
                 $body[$key] = array_values($options[$key]);
             }
         }
+        foreach (['deviceRiskRequestId' => 'is_string', 'deviceRisk' => 'is_string', 'clientSignals' => 'is_string', 'securityChanges' => 'is_array', 'context' => 'is_array'] as $key => $is) {
+            if (isset($options[$key]) && !$is($options[$key])) {
+                throw new TouchqueConfigException("recovery->start(): \"$key\" must be " . ($is === 'is_string' ? 'a string' : 'an array'));
+            }
+        }
+        $body += RiskEvidence::body(
+            $options['deviceRiskRequestId'] ?? null,
+            $options['deviceRisk'] ?? null,
+            $options['clientSignals'] ?? null,
+            $options['securityChanges'] ?? null,
+            $options['context'] ?? null
+        );
         return $this->http->post('/recovery/start', $body);
     }
 

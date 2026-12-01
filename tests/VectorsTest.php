@@ -78,6 +78,8 @@ class VectorsTest extends TestCase
                 $this->assertSame($c['expected']['prompt'], $res['prompt'], "{$c['name']} ($via)");
                 $this->assertSame($c['expected']['reasonCodes'], array_column($res['reasons'], 'code'), "{$c['name']} ($via)");
                 $this->assertSame($c['expected']['assurance'], $res['assurance'], "{$c['name']} ($via)");
+                // null: no correlationId in the result (absent, or not of the accepted shape).
+                $this->assertSame($c['expected']['correlationId'], $res['correlationId'] ?? null, "{$c['name']} ($via)");
             }
         }
     }

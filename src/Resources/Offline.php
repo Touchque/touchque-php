@@ -11,6 +11,11 @@ class Offline
 {
     private const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
     private const DEVICE_CODE_LENGTH = 10;
+    /**
+     * Refusals in the API's error shape (`{ code, reason? }`): the code is the result's `reason`,
+     * and the API's `reason` (`'action'`, `'risk'`) its `detail`.
+     */
+    private const REFUSAL_CODES = ['passkey_required', 'phone_not_attested', 'blocked'];
 
     private HttpClient $http;
 
@@ -37,6 +42,16 @@ class Offline
      * answer's `qrFormat` says which format `qr` is. `$includeQrTerminal = true` adds `qrTerminal`:
      * the QR drawn with Unicode half blocks (lines separated by "\n"), ready to print in a terminal
      * (null when it could not be drawn).
+     *
+     * The QR is a sign-in like a push: pass what the page sent (`$deviceRiskRequestId`,
+     * `$clientSignals`, `$deviceRisk`) and your `$securityChanges` and `$context` as you would to
+     * `login->request()`; the answer has `caseCode`, `reasons` and `riskLevel`. `$passkeyCapable =
+     * true`: your page can run a passkey ceremony for this sign-in, so when Touchque's risk check
+     * asks for a phishing-resistant approval the QR is refused with `passkey_required` and your page
+     * asks for the passkey; without it, the QR keeps its number matching. Sent only when true.
+     * Refusals throw TouchqueAPIException: 403 `passkey_required` (`getReason()` `'action'` or
+     * `'risk'`), `phone_not_attested` or `blocked` (`getReason()` `'action'`), and 503
+     * `risk_unavailable` (TouchqueRiskUnavailableException).
      */
     public function challenge(
         string $externalUsername,
@@ -49,7 +64,13 @@ class Offline
         ?string $requestId = null,
         bool $requireNumberMatch = false,
         ?string $qrFormat = null,
-        bool $includeQrTerminal = false
+        bool $includeQrTerminal = false,
+        ?string $deviceRiskRequestId = null,
+        ?string $deviceRisk = null,
+        ?string $clientSignals = null,
+        ?array $securityChanges = null,
+        ?array $context = null,
+        bool $passkeyCapable = false
     ): array {
         $body = ['externalUsername' => $externalUsername, 'type' => $type];
         if ($details !== null) {
@@ -79,6 +100,10 @@ class Offline
         if ($includeQrTerminal) {
             $body['includeQrTerminal'] = true;
         }
+        $body += RiskEvidence::body($deviceRiskRequestId, $deviceRisk, $clientSignals, $securityChanges, $context);
+        if ($passkeyCapable) {
+            $body['passkeyCapable'] = true;
+        }
         return $this->http->post('/offline/challenge', $body);
     }
 
@@ -86,7 +111,12 @@ class Offline
      * Verifies the 7-character code shown on the phone. Never throws for a
      * wrong/expired/used code — check `approved`; `reason` is one of
      * invalid_code | locked | expired | used | unknown_challenge |
-     * request_rejected | too_many_failures | device_not_enrolled.
+     * request_rejected | too_many_failures | device_not_enrolled |
+     * passkey_required | phone_not_attested | blocked. For the last three,
+     * `detail` says what lay behind it when the API names it (`'action'`: one
+     * of your Touchque Actions, `'risk'`: the risk check) and `caseCode` is the
+     * refusal's case code. A 503 `risk_unavailable` throws
+     * TouchqueRiskUnavailableException.
      */
     public function verify(string $challengeId, string $code): array
     {
@@ -99,15 +129,40 @@ class Offline
     /**
      * Verifies the rolling time-based code (no QR scan needed). Refused for critical action types.
      * `$requestId`: the push this sign-in belongs to — a code is refused (`request_rejected`) once the phone rejected it.
+     *
+     * Like `challenge()`, it takes the end user's `$userAgent`, the page's evidence
+     * (`$deviceRiskRequestId`, `$clientSignals`…) and `$passkeyCapable`, and answers `caseCode`,
+     * `reasons` and `riskLevel`. A refusal is `['approved' => false, 'reason', 'detail'?]`
+     * (`passkey_required` with `detail` `'action'` or `'risk'`, `phone_not_attested`, `blocked`);
+     * a 503 `risk_unavailable` throws TouchqueRiskUnavailableException.
      */
-    public function verifyTotp(string $externalUsername, string $code, string $type = 'LOGIN', ?string $clientIp = null, ?string $requestId = null): array
-    {
+    public function verifyTotp(
+        string $externalUsername,
+        string $code,
+        string $type = 'LOGIN',
+        ?string $clientIp = null,
+        ?string $requestId = null,
+        ?string $userAgent = null,
+        ?string $deviceRiskRequestId = null,
+        ?string $deviceRisk = null,
+        ?string $clientSignals = null,
+        ?array $securityChanges = null,
+        ?array $context = null,
+        bool $passkeyCapable = false
+    ): array {
         $body = ['externalUsername' => $externalUsername, 'code' => $code, 'type' => $type];
         if ($clientIp !== null) {
             $body['clientIp'] = $clientIp;
         }
+        if ($userAgent !== null && $userAgent !== '') {
+            $body['userAgent'] = $userAgent;
+        }
         if ($requestId !== null) {
             $body['requestId'] = $requestId;
+        }
+        $body += RiskEvidence::body($deviceRiskRequestId, $deviceRisk, $clientSignals, $securityChanges, $context);
+        if ($passkeyCapable) {
+            $body['passkeyCapable'] = true;
         }
         return $this->notApprovedAsResult(fn () => $this->http->post('/offline/totp/verify', $body));
     }
@@ -330,11 +385,27 @@ class Offline
             return $call();
         } catch (TouchqueAPIException $err) {
             if ($err->getStatus() < 500) {
-                return [
+                // A refusal in the API's { code, reason } shape: the code is the reason, and the
+                // API's reason ('action', 'risk') says what lay behind it.
+                $code = $err->getErrorCode();
+                $refusal = is_string($code) && in_array($code, self::REFUSAL_CODES, true) ? $code : null;
+                $reason = $err->getReason();
+                $result = [
                     'approved' => false,
-                    'reason' => $err->getReason() ?? $err->getErrorCode() ?? ($err->getData()['error'] ?? null),
+                    'reason' => $refusal ?? $reason ?? $code ?? ($err->getData()['error'] ?? null),
                     'attemptsLeft' => $err->getAttemptsLeft(),
                 ];
+                // POST /offline/totp/verify names what refused the code in blockedBy.
+                $blockedBy = $err->getData()['blockedBy'] ?? null;
+                if (is_string($blockedBy) && $blockedBy !== '') {
+                    $result['detail'] = $blockedBy;
+                } elseif ($refusal !== null && is_string($reason) && $reason !== '' && $reason !== $refusal) {
+                    $result['detail'] = $reason;
+                }
+                if ($err->getCaseCode() !== null) {
+                    $result['caseCode'] = $err->getCaseCode();
+                }
+                return $result;
             }
             throw $err;
         }

@@ -114,6 +114,11 @@ class Webhook
     /**
      * Verify the signature of an incoming Touchque webhook and return the decoded payload.
      *
+     * A login result carries `riskLevel`: how risky Touchque's risk engine found the request, in
+     * one word (`low`, `medium`, `high`, `critical`, `unknown` or `unavailable`; absent from older
+     * servers). `riskScore` next to it is a capped sum of the risk flags' weights, not a
+     * probability: compare `riskLevel` instead.
+     *
      * @param string      $rawBody           The raw request body, exactly as received.
      * @param string|null $signature         The `x-signature` header value. If null, the
      *                                       `signature` field inside the body is used.

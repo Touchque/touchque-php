@@ -12,13 +12,16 @@ class TouchqueAPIException extends TouchqueException
         return $this->getCode();
     }
 
-    /** Machine-readable error code (e.g. "device_not_linked", "unknown_action"). */
+    /** Machine-readable error code (e.g. "device_not_linked", "unknown_action"); see TouchqueErrorCodes. */
     public function getErrorCode(): ?string
     {
         return $this->getData()['code'] ?? null;
     }
 
-    /** Offline sign: why a code was not approved. */
+    /**
+     * Offline sign: why a code was not approved. With the error code `passkey_required` or
+     * `blocked`: what lies behind it (`'action'`: one of your Touchque Actions, `'risk'`…).
+     */
     public function getReason(): ?string
     {
         return $this->getData()['reason'] ?? null;
@@ -30,10 +33,19 @@ class TouchqueAPIException extends TouchqueException
         return $this->getData()['attemptsLeft'] ?? null;
     }
 
-    /** Seconds to wait before retrying (429 / 423). */
+    /** Seconds to wait before retrying (429 / 423, 503 `risk_unavailable`). */
     public function getRetryAfter(): ?int
     {
         return $this->getData()['retryAfter'] ?? null;
+    }
+
+    /**
+     * Whether the same call can succeed when tried again later: true only for
+     * TouchqueRiskUnavailableException (503 `risk_unavailable`).
+     */
+    public function isRetryable(): bool
+    {
+        return false;
     }
 
     /**
