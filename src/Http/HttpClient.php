@@ -3,13 +3,14 @@
 namespace Touchque\Http;
 
 use Touchque\Config;
+use Touchque\RequestId;
 use Touchque\Exceptions\TouchqueAPIException;
 use Touchque\Exceptions\TouchqueFeatureException;
 use Touchque\Exceptions\TouchqueNetworkException;
 
 class HttpClient
 {
-    private const SDK_VERSION = '6.1.0';
+    private const SDK_VERSION = '6.2.0';
     private Config $config;
 
     /** @internal The SDK's own log (silent unless the Config has a logger or debug). */
@@ -104,7 +105,9 @@ class HttpClient
         $nonce = bin2hex(random_bytes(16));
         $signature = $this->signRequest($method, $pathWithQuery, $bodyStr, $timestamp, $nonce);
 
+        $requestId = $this->config->nextRequestId();
         $headers = [
+            RequestId::HEADER . ': ' . $requestId,
             'x-api-key: ' . $this->config->getApiKey(),
             'x-signature: ' . $signature,
             'x-timestamp: ' . $timestamp,
@@ -144,12 +147,15 @@ class HttpClient
         }
 
         if ($error || $raw === false) {
-            throw new TouchqueNetworkException('Network error: ' . $error);
+            throw new TouchqueNetworkException('Network error: ' . $error, 0, ['requestId' => $requestId]);
         }
 
         $headerText = substr($raw, 0, $headerSize);
         $body = substr($raw, $headerSize);
         $responseData = json_decode($body, true) ?? [];
+        if (!is_array($responseData)) {
+            $responseData = [];
+        }
 
         // A redirect is not followed (see above) and is never an answer: a 3xx is an error too, or a
         // wrong baseUrl would read as an empty success.
@@ -160,7 +166,8 @@ class HttpClient
             if ($retryAfter !== null) {
                 $responseData['retryAfter'] = (int)$retryAfter;
             }
-            throw TouchqueFeatureException::fromResponse($errorMessage, $statusCode, $responseData);
+            throw TouchqueFeatureException::fromResponse($errorMessage, $statusCode, $responseData)
+                ->withRequestId(RequestId::answered($headerText, $responseData, $requestId, $statusCode));
         }
 
         return $asText ? $body : $responseData;

@@ -3,6 +3,11 @@
 All notable changes to this project will be documented in this file. The
 format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [6.2.0] — 2026-12-08
+
+### Added
+- **Request ids and case codes on every error.** Every API request sends `X-Request-Id`: the id your new `Config` argument `requestId` (a callable, last argument) returns, when it is 1-64 of `A-Z a-z 0-9 . _ -`, else `rq_` and 16 random characters. `TouchqueAPIException::getRequestId()` is the answer's `X-Request-Id` header, else a 5xx body's `requestId`, else the id sent; `TouchqueNetworkException::getRequestId()` is the id sent. `getCaseCode()` now also returns a 5xx answer's error case code (`TQ-…`, `OR-…`); it stays a free string. `TouchqueAgent` calls send and read the header too. README: "Case codes and request ids" under "Errors".
+
 ## [6.1.0] — 2026-12-01
 
 ### Added

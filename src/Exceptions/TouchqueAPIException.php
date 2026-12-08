@@ -6,6 +6,8 @@ namespace Touchque\Exceptions;
  * HTTP status; `getData()` is the decoded JSON body. */
 class TouchqueAPIException extends TouchqueException
 {
+    private ?string $requestId = null;
+
     /** HTTP status code (e.g. 404, 429, 423). Alias for `getCode()`. */
     public function getStatus(): int
     {
@@ -49,13 +51,29 @@ class TouchqueAPIException extends TouchqueException
     }
 
     /**
-     * "Why?" case code of a refusal (`K7P-2QX`): show it to the user ("Tell your
-     * support team: K7P-2QX"); your team opens the decision by it in the
-     * dashboard. Null for other errors.
+     * The code to show the user ("Tell support: OR-7K2P-9QXM"): a refusal's "Why?" case
+     * code (`K7P-2QX`), or a 5xx error's case code (`TQ-…`, `OR-…`); your team opens it in
+     * the dashboard. Null when the answer has none.
      */
     public function getCaseCode(): ?string
     {
         $code = $this->getData()['caseCode'] ?? null;
         return is_string($code) ? $code : null;
+    }
+
+    /**
+     * The call's `X-Request-Id` (Touchque's answer header, else the body's, else the one
+     * sent): log it; your team can search it in the dashboard.
+     */
+    public function getRequestId(): ?string
+    {
+        return $this->requestId;
+    }
+
+    /** @internal Sets the call's X-Request-Id; returns this exception. */
+    public function withRequestId(?string $requestId): self
+    {
+        $this->requestId = $requestId;
+        return $this;
     }
 }

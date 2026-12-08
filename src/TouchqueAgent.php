@@ -23,6 +23,9 @@ use Touchque\Http\HttpClient;
  */
 class TouchqueAgent
 {
+    /** The X-Request-Id of the last call, as Touchque answered it. */
+    private ?string $answeredRequestId = null;
+
     public const ASSERTION_TYPE = 'urn:ietf:params:oauth:client-assertion-type:jwt-bearer';
 
     private string $agentId;
@@ -142,10 +145,17 @@ class TouchqueAgent
     /** @return array{0:int,1:array} */
     private function http(string $method, string $url, array $headers, ?string $body): array
     {
+        $requestId = RequestId::generate();
+        $headers[] = RequestId::HEADER . ': ' . $requestId;
+        $headerText = '';
         $ch = curl_init($url);
         $opts = [
             CURLOPT_RETURNTRANSFER => true,
             CURLOPT_HTTPHEADER => $headers,
+            CURLOPT_HEADERFUNCTION => static function ($ch, string $line) use (&$headerText): int {
+                $headerText .= $line;
+                return strlen($line);
+            },
             CURLOPT_TIMEOUT_MS => $this->timeoutMs,
             CURLOPT_FOLLOWLOCATION => false,
             CURLOPT_CUSTOMREQUEST => $method,
@@ -161,18 +171,22 @@ class TouchqueAgent
             curl_close($ch);
         }
         if ($error || $raw === false) {
-            throw new TouchqueNetworkException('Network error: ' . $error);
+            throw new TouchqueNetworkException('Network error: ' . $error, 0, ['requestId' => $requestId]);
         }
-        return [$status, json_decode((string)$raw, true) ?? []];
+        $data = json_decode((string)$raw, true);
+        $data = is_array($data) ? $data : [];
+        $this->answeredRequestId = RequestId::answered($headerText, $data, $requestId, $status);
+        return [$status, $data];
     }
 
-    private static function failure(int $status, array $data): TouchqueAPIException
+    private function failure(int $status, array $data): TouchqueAPIException
     {
         $data['code'] = $data['code'] ?? ($data['error'] ?? null);
         if (isset($data['retry_after']) && !isset($data['retryAfter'])) {
             $data['retryAfter'] = (int)$data['retry_after'];
         }
-        return TouchqueFeatureException::fromResponse($data['error_description'] ?? ($data['error'] ?? 'Unknown API Error'), $status, $data);
+        return TouchqueFeatureException::fromResponse($data['error_description'] ?? ($data['error'] ?? 'Unknown API Error'), $status, $data)
+            ->withRequestId($this->answeredRequestId);
     }
 
     private function fetchToken(): string
@@ -188,7 +202,7 @@ class TouchqueAgent
         }
         [$status, $data] = $this->http('POST', $url, ['Content-Type: application/x-www-form-urlencoded', 'DPoP: ' . $this->dpop('POST', $url)], http_build_query($form));
         if ($status !== 200) {
-            throw self::failure($status, $data);
+            throw $this->failure($status, $data);
         }
         $this->token = ['value' => $data['access_token'], 'expiresAt' => time() + (int)($data['expires_in'] ?? 600)];
         return $this->token['value'];
@@ -219,7 +233,7 @@ class TouchqueAgent
             return $this->request($method, $path, $body, true);
         }
         if ($status < 200 || $status >= 300) {
-            throw self::failure($status, $data);
+            throw $this->failure($status, $data);
         }
         return $data;
     }
