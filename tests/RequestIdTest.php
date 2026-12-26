@@ -81,7 +81,7 @@ class RequestIdTest extends TestCase
             $this->fail('a 500 answer must throw');
         } catch (TouchqueAPIException $e) {
             $this->assertSame(500, $e->getStatus());
-            $this->assertSame('OR-7K2P-9QXM', $e->getCaseCode());
+            $this->assertSame('7K2-P9Q-XMB', $e->getCaseCode());
             $this->assertSame('mine-1', $e->getRequestId());
         }
     }

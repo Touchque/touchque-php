@@ -5,8 +5,8 @@ namespace Touchque\Exceptions;
 /**
  * The organization behind your workspace cannot use this feature here (HTTP
  * 403). `getFeatureReason()`:
- * - `not_in_plan`: not in its plan (`feature_not_in_plan`); an owner or admin
- *   adds it in the Touchque dashboard;
+ * - `not_in_plan`: not in its plan (`feature_not_in_plan`); Touchque turns
+ *   modules on, so ask Touchque support (support.touchque.com);
  * - `read_only`: being turned off (`feature_read_only`); reads still work for
  *   14 days, changes are refused;
  * - `off`: switched off on this Touchque deployment (`feature_off`).

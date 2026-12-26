@@ -10,7 +10,7 @@ use Touchque\Exceptions\TouchqueNetworkException;
 
 class HttpClient
 {
-    private const SDK_VERSION = '6.2.0';
+    private const SDK_VERSION = '6.2.1';
     private Config $config;
 
     /** @internal The SDK's own log (silent unless the Config has a logger or debug). */
